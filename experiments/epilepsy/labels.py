@@ -19,6 +19,10 @@ local file label_conflicts.csv; the console shows only the number per group. A c
 normal-EEG patient with Epilepsy = Y in any metadata sheet; a TUEP control or normal-EEG patient whose free text
 ('Other Diagnosis') mentions epilepsy in a row without Y; a TUAB patient in both TUAB splits; a TUEP control in the
 TUEG Epilepsy = Y folder. Free text is never used as a label, only to exclude.
+A normal-EEG patient with a seizure annotation (.csv_bi) in any of its TUSZ files is also a conflict (decided
+28 Nov, PC1 checkpoint 03): it leaves the normal-EEG group and is listed in label_conflicts.csv, but its TUSZ
+recordings stay in stage 1 under the usual TUSZ split rules (group tusz_seiz). A patient with any other conflict
+as well is excluded from everything.
 
 Outputs:
     <out>/labels.csv, <out>/meta.csv                      (package files: patient codes, never in git)
@@ -38,6 +42,8 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 import pandas as pd
+
+from experiments.epilepsy import seizure_cut as SC
 
 GROUP_LABEL = {"tuep_epi": "epilepsy", "tuep_ctrl": "no_epilepsy", "tueg_y": "epilepsy", "tusz_y": "epilepsy",
                "tuab_train": "normal_eeg", "tuab_eval": "normal_eeg", "tusz_seiz": None}
@@ -67,6 +73,7 @@ RE_SES = re.compile(r"^s\d{3}_(\d{4})$", re.I)
 RE_MONTAGE = re.compile(r"^\d{2}_tcp_[a-z_]+$", re.I)
 RE_PID = re.compile(r"(?<![a-z])([a-z]{8})(?![a-z])")
 EPILEPSY_WORDS = re.compile(r"epilep|seizure disorder|\bsz d/o\b|\bseizure d/o\b", re.I)   # as the 23 Nov scan
+SEIZURE_ISSUE = "normal EEG with a TUSZ seizure annotation"     # conflict that keeps the TUSZ files for stage 1
 
 
 # ----------------------------------------------------------------------------------------------- readers
@@ -267,12 +274,24 @@ def build(root, read_headers=True):
         conflicts.append(dict(pid=p, group=g, issue="TUAB normal in both train and eval split"))
     for p in sorted(p for p, g in group.items() if g == "tuep_ctrl" and p in tueg_y):
         conflicts.append(dict(pid=p, group=g, issue="TUEP control in the TUEG Epilepsy = Y folder"))
+    seizure_normal = set()
+    for s in TUSZ_SPLITS:
+        for r in tusz_recs[s]:
+            p = r["pid"]
+            if group.get(p) in ("tuab_train", "tuab_eval") and p not in seizure_normal and SC.intervals_for_edf(r["path"]):
+                seizure_normal.add(p)
+                conflicts.append(dict(pid=p, group=group[p], issue=SEIZURE_ISSUE))
     conflicts = pd.DataFrame(conflicts, columns=["pid", "group", "issue"]).drop_duplicates()
     excluded = set(conflicts.pid)
+    stage1_only = seizure_normal - set(conflicts.pid[conflicts.issue != SEIZURE_ISSUE])
     info["excluded_for_conflicts"] = dict(Counter(group[p] for p in excluded))
     info["conflict_issues"] = dict(Counter(conflicts.issue)) if len(conflicts) else {}
+    info["conflicts_kept_for_stage1_only"] = dict(Counter(group[p] for p in stage1_only))
     for p in excluded:
-        del group[p]
+        if p in stage1_only:
+            group[p] = "tusz_seiz"
+        else:
+            del group[p]
 
     # recordings per patient: from the patient's group source only ("diag"); TUSZ files also as "seizure"
     recs = []
@@ -388,8 +407,9 @@ def main():
     meta = make_meta(cohort, recs, read_headers=not a.no_headers)
     write(cohort, recs, conflicts, meta, a.out, a.work)
     print(summary(cohort, recs, info))
-    print(f"label conflicts: {conflicts.pid.nunique()} patients excluded from everything "
-          f"(details in {Path(a.work) / 'label_conflicts.csv'}, local only)")
+    kept = sum(info.get("conflicts_kept_for_stage1_only", {}).values())
+    print(f"label conflicts: {conflicts.pid.nunique()} patients excluded from the labels; {kept} of them keep their "
+          f"TUSZ files for stage 1 only (details in {Path(a.work) / 'label_conflicts.csv'}, local only)")
 
 
 if __name__ == "__main__":

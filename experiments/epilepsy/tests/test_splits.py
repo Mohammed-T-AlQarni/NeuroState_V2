@@ -110,6 +110,37 @@ def test_patient_in_two_groups(cohort):
         S.check(s, dup)
 
 
+def test_leak_conflict_patients(cohort):
+    s = S.make_splits(cohort)
+    moved = sorted(cohort.pid[(cohort.group == "tusz_seiz") & (cohort.tusz_split == "train")])[0]
+    conf = pd.DataFrame({"pid": ["zzzzzzzz", moved], "group": ["tuep_ctrl", "tuab_train"], "issue": ["a", "b"]})
+    S.check(s, cohort, conf)                                  # moved patient in stage 1 only: allowed
+    for k in ("run_C_extra", "t1_r0_f0_val"):
+        s2 = S.make_splits(cohort)
+        s2[k] = pd.concat([s2[k], pd.DataFrame({"pid": [moved], "label": ["normal_eeg"]})])
+        with pytest.raises(S.LeakError):
+            S.check(s2, cohort, conf)
+    s3 = S.make_splits(cohort)
+    s3["tusz_dev"] = pd.concat([s3["tusz_dev"], pd.DataFrame({"pid": ["zzzzzzzz"]})])   # fully excluded patient
+    with pytest.raises(S.LeakError):
+        S.check(s3, cohort, conf)
+    still = cohort.pid[cohort.group == "tuab_train"].iloc[0]  # a conflict patient left in a label group
+    with pytest.raises(S.LeakError):
+        S.check(s, cohort, pd.concat([conf, pd.DataFrame({"pid": [still], "group": ["tuab_train"], "issue": ["c"]})]))
+
+
+def test_expect_lists_and_lock(cohort, tmp_path):
+    s = S.make_splits(cohort)
+    found = S.counts(s, cohort)
+    k = "T1 test patients per fold (epilepsy)"
+    assert S.compare(found, {k: found[k]}) == [] and S.compare(found, {k: found[k] + [999]}) != []
+    assert S.EXPECT["T1 test patients per fold (no_epilepsy)"] == [19, 20]
+    S.write(s, tmp_path)
+    (tmp_path / "splits" / "LOCK.sha256").write_text("x")
+    with pytest.raises(SystemExit):
+        S.write(s, tmp_path)                                  # locked split files are never rewritten
+
+
 def test_expect_reports_mismatches(cohort):
     s = S.make_splits(cohort)
     found = S.counts(s, cohort)

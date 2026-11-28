@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from _fakes import edf_name, fake_pid, write_edf, write_emotiv_csv
+from _fakes import edf_name, fake_pid, write_csv_bi, write_edf, write_emotiv_csv
 from experiments.epilepsy import labels as L
 
 TINY = np.zeros((2, 512))
@@ -27,7 +27,7 @@ def drive(tmp_path_factory):
     root = tmp_path_factory.mktemp("drive") / "NeuroState"
     pid = {k: fake_pid(i) for i, k in enumerate(
         ["epi1", "epi2", "epi3", "ctl1", "ctl2", "ctl3", "tueg1", "tueg2", "szY1", "szY2", "szN1", "szN2",
-         "tab1", "tab2", "tab3"])}
+         "tab1", "tab2", "tab3", "tab4", "tab5"])}
     # TUEP
     for k in ("epi1", "epi2", "epi3"):
         _edf(root / "TUH/TUEP/00_epilepsy" / pid[k] / "s001_2010/02_tcp_le" / edf_name(pid[k]))
@@ -42,6 +42,9 @@ def drive(tmp_path_factory):
     for k, s in (("epi1", "train"), ("szY1", "train"), ("szN1", "train"), ("tueg2", "train"), ("szY2", "dev"),
                  ("szN2", "eval")):
         _edf(tusz / s / pid[k] / "s001_2003/02_tcp_le" / edf_name(pid[k]))
+    # TUAB normals also in TUSZ: tab4 has a seizure annotation (conflict, stage 1 only); tab5 only background
+    for k, s, ev in (("tab4", "train", [(0, 1, "bckg"), (1, 2, "seiz")]), ("tab5", "dev", [(0, 2, "bckg")])):
+        write_csv_bi(_edf(tusz / s / pid[k] / "s001_2003/02_tcp_le" / edf_name(pid[k])), ev)
     _sheet(root / "TUH/TUH_Additional/TUSZ_v2.0.6/DOCS/metadata_v06r.xlsx", "TUSZ",
            [(pid["szY1"], "Y", ""), (pid["szY2"], "N", ""), (pid["szY2"], "Y", ""), (pid["szN1"], "N", ""),
             (pid["epi1"], "Y", ""), (pid["tueg2"], "Y", ""), (pid["szN2"], "N", "history of epilepsy"),
@@ -56,7 +59,8 @@ def drive(tmp_path_factory):
     inv = root / "Claude_Workspace/inventory"
     inv.mkdir(parents=True)
     man = []
-    for k, s in (("tab1", "train"), ("tab2", "train"), ("tab3", "eval"), ("epi2", "train"), ("szN2", "eval")):
+    for k, s in (("tab1", "train"), ("tab2", "train"), ("tab3", "eval"), ("epi2", "train"), ("szN2", "eval"),
+                 ("tab4", "eval"), ("tab5", "train")):
         p = root / f"New_TUH_Downloads/TUAB_v3.0.1_normal/edf/{s}/normal/01_tcp_ar" / edf_name(pid[k])
         _edf(p)
         man.append(dict(patient_id=pid[k], local_edf_path=str(p), tuab_split=s, label="normal_eeg"))
@@ -125,7 +129,7 @@ def test_recordings(built):
     assert set(d.group[d.pid == pid["szY1"]]) == {"tusz_y"}
     s = recs[recs.role == "seizure"]
     assert pid["epi1"] not in set(s.pid)                      # TUEP patients never in stage 1
-    assert {pid["szY1"], pid["szN1"], pid["tueg2"], pid["szY2"]} <= set(s.pid)
+    assert {pid["szY1"], pid["szN1"], pid["tueg2"], pid["szY2"], pid["tab4"], pid["tab5"]} <= set(s.pid)
     assert pid["szN2"] not in set(recs.pid)                  # excluded patients have no recordings at all
     assert set(d.path[d.pid == "ng0002"].map(lambda p: p.split("signal-")[1])) == {"2-1.csv.gz"}   # first session
     first = d[d.pid == pid["epi1"]].sort_values(["ses", "tok"]).iloc[0]
@@ -140,9 +144,33 @@ def test_conflicts_excluded_and_counted(built):
     assert (pid["szN2"], "free text in TUSZ metadata_v06r mentions epilepsy") in issues
     assert (pid["tab2"], "free text in TUEG metadata_v19 mentions epilepsy") in issues
     assert not any(p == pid["tab1"] for p, _ in issues)       # free text without epilepsy words: kept
-    assert info["excluded_for_conflicts"] == {"tuep_ctrl": 2, "tuab_eval": 1, "tuab_train": 1}
+    assert info["excluded_for_conflicts"] == {"tuep_ctrl": 2, "tuab_eval": 2, "tuab_train": 1}
     assert set(conflicts.group) == {"tuep_ctrl", "tuab_eval", "tuab_train"}
     assert "TUEG metadata_v19" in info["metadata_sheets_read"]
+
+
+def test_normal_eeg_with_tusz_seizure(built, tmp_path, monkeypatch):
+    """Decision 28 Nov: a normal-EEG patient with a TUSZ seizure annotation leaves the normal-EEG group (a counted
+    conflict) but keeps its TUSZ files for stage 1; a normal-EEG patient with background-only TUSZ files stays."""
+    _, pid, c, recs, conflicts, info = built
+    assert (pid["tab4"], L.SEIZURE_ISSUE) in {(r.pid, r.issue) for r in conflicts.itertuples()}
+    assert c.group[pid["tab4"]] == "tusz_seiz" and pd.isna(c.label[pid["tab4"]])
+    assert info["conflicts_kept_for_stage1_only"] == {"tuab_eval": 1}
+    assert c.group[pid["tab5"]] == "tuab_train" and pid["tab5"] not in set(conflicts.pid)
+    d, s = recs[recs.role == "diag"], recs[recs.role == "seizure"]
+    assert pid["tab4"] not in set(d.pid)                      # no diagnosis recordings (TUAB or TUSZ)
+    assert set(s.group[s.pid == pid["tab4"]]) == {"tusz_seiz"} and set(s.split[s.pid == pid["tab4"]]) == {"train"}
+    cohort = c.reset_index()
+    L.write(cohort, recs, conflicts, L.make_meta(cohort, recs, read_headers=False), tmp_path / "o", tmp_path / "w")
+    assert pid["tab4"] not in set(pd.read_csv(tmp_path / "o" / "labels.csv").pid)
+    from experiments.epilepsy import splits as S
+    monkeypatch.setattr(S, "N_REPEATS", 0)                   # too few fake TUEP patients for 5 folds; T1 not tested here
+    sp = S.make_splits(cohort)
+    S.check(sp, cohort, conflicts)                            # allowed in stage 1, nowhere else
+    assert pid["tab4"] in set(sp["tusz_train"].pid)            # no longer T2, so it can pretrain
+    assert pid["tab4"] not in set(sp["t2"].pid) | set(sp["run_C_extra"].pid)
+    for p in conflicts.pid[conflicts.issue != L.SEIZURE_ISSUE]:
+        assert all(p not in set(v.pid) for v in sp.values())
 
 
 def test_meta_and_write(built, tmp_path):

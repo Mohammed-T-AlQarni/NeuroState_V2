@@ -29,17 +29,20 @@ N_REPEATS, N_FOLDS, VAL_FRAC = 3, 5, 0.15
 TUEP = ("tuep_epi", "tuep_ctrl")
 EXTERNAL = ("nigeria", "guinea_bissau")
 
-# counts in shared/PLAN.md (24 / 27 Nov 2026)
+# accepted counts (shared/PLAN.md + shared/DECISIONS.md of 28 Nov 2026): 2 label conflicts excluded (1 TUEP
+# control, 1 TUAB-train normal), plus the TUAB-train normal with a TUSZ seizure annotation moved to stage 1 only
+# (it was already in TUSZ train, so stage 1 does not change). A list means: these values per fold.
 EXPECT = {
-    "patients tuep_epi": 100, "patients tuep_ctrl": 100, "patients tueg_y": 306, "patients tusz_y": 295,
-    "patients tuab_train": 1151, "patients tuab_eval": 148,
-    "T1 test patients per fold (epilepsy)": 20, "T1 test patients per fold (no_epilepsy)": 20,
+    "patients tuep_epi": 100, "patients tuep_ctrl": 99, "patients tueg_y": 306, "patients tusz_y": 295,
+    "patients tuab_train": 1149, "patients tuab_eval": 148, "patients tusz_seiz": 343,
+    "T1 test patients per fold (epilepsy)": [20], "T1 test patients per fold (no_epilepsy)": [19, 20],
     "t2": 148, "t3_heldout": 23, "t3_heldout tueg_y": 1, "t3_heldout tusz_y": 22, "t3_tuep": 29,
-    "run_B_extra": 578, "run_B_extra tusz_y": 273, "run_B_extra tueg_y": 305, "run_C_extra": 1729,
-    "run_C_extra tuab_train": 1151, "tusz_train": 562, "tusz_dev": 50, "tusz_eval": 43,
-    "patients nigeria epilepsy": 128, "patients nigeria no_epilepsy": 97,
+    "run_B_extra": 578, "run_B_extra tusz_y": 273, "run_B_extra tueg_y": 305, "run_C_extra": 1727,
+    "run_C_extra tuab_train": 1149, "tusz_train": 541, "tusz_dev": 47, "tusz_eval": 43,
+    "patients nigeria epilepsy": 128, "patients nigeria no_epilepsy": 92,
     "patients guinea_bissau epilepsy": 51, "patients guinea_bissau no_epilepsy": 46,
 }
+STAGE1 = ("tusz_train", "tusz_dev", "tusz_eval")
 
 
 class LeakError(AssertionError):
@@ -87,14 +90,25 @@ def make_splits(cohort: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return s
 
 
-def check(s: dict[str, pd.DataFrame], cohort: pd.DataFrame):
-    """Raise LeakError on any leak. Messages give counts and list names, never patient codes."""
+def check(s: dict[str, pd.DataFrame], cohort: pd.DataFrame, conflicts: pd.DataFrame | None = None):
+    """Raise LeakError on any leak. Messages give counts and list names, never patient codes.
+    conflicts (label_conflicts.csv): a conflict patient may be in no list at all, except one moved to stage 1 only
+    (group tusz_seiz in the cohort), which may be in the TUSZ stage 1 lists only."""
     problems = []
     if not cohort.pid.is_unique:
         problems.append(f"{int(cohort.pid.duplicated().sum())} patients appear in two groups")
     group = dict(zip(cohort.pid, cohort.group))
     tuep = set(cohort.pid[cohort.group.isin(TUEP)])
-    train_lists = {k: set(v.pid) for k, v in s.items() if k.startswith("run_") or k in ("tusz_train", "tusz_dev")}
+    train_lists = {k: set(v.pid) for k, v in s.items() if k.startswith("run_") or k in STAGE1}
+    if conflicts is not None and len(conflicts):
+        conf = set(conflicts.pid)
+        stage1_only = {p for p in conf if group.get(p) == "tusz_seiz"}
+        if conf & set(group) - stage1_only:
+            problems.append(f"{len(conf & set(group) - stage1_only)} conflict patients still in a label group")
+        for k, v in s.items():
+            allowed = stage1_only if k in STAGE1 else set()
+            if (conf - allowed) & set(v.pid):
+                problems.append(f"{k}: {len((conf - allowed) & set(v.pid))} excluded conflict patients")
     test_other = {"t2": set(s["t2"].pid), "t3_heldout": set(s["t3_heldout"].pid),
                   "T4": set(cohort.pid[cohort.group.isin(EXTERNAL)])}
     for r in range(N_REPEATS):
@@ -121,7 +135,7 @@ def check(s: dict[str, pd.DataFrame], cohort: pd.DataFrame):
         for r in range(N_REPEATS):
             if test & set(s[f"t1_r{r}"].pid):
                 problems.append(f"t1_r{r}: {len(test & set(s[f't1_r{r}'].pid))} {name} test patients")
-    for k in ("tusz_train", "tusz_dev", "tusz_eval"):
+    for k in STAGE1:
         if set(s[k].pid) & tuep:
             problems.append(f"{k}: {len(set(s[k].pid) & tuep)} TUEP patients")
     tusz_sets = [set(s[k].pid) for k in ("tusz_train", "tusz_dev", "tusz_eval")]
@@ -163,7 +177,7 @@ def compare(found: dict, expect=EXPECT) -> list[str]:
     for k, v in expect.items():
         f = found.get(k)
         if isinstance(f, list):
-            if f != [v]:
+            if f != (v if isinstance(v, list) else [v]):
                 bad.append(f"{k}: expected {v}, found {f}")
         elif f != v:
             bad.append(f"{k}: expected {v}, found {f}")
@@ -172,6 +186,8 @@ def compare(found: dict, expect=EXPECT) -> list[str]:
 
 def write(s, out):
     d = Path(out) / "splits"
+    if (d / "LOCK.sha256").exists():
+        raise SystemExit(f"{d} is locked (LOCK.sha256): split files are never rewritten")
     d.mkdir(parents=True, exist_ok=True)
     for k, v in s.items():
         v.to_csv(d / f"{k}.csv", index=False)
@@ -181,12 +197,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--cohort", required=True)
     ap.add_argument("--out", required=True, help="package folder; files go to <out>/splits/")
-    ap.add_argument("--expect", action="store_true", help="compare counts with shared/PLAN.md")
+    ap.add_argument("--conflicts", help="label_conflicts.csv (default: next to --cohort, if present)")
+    ap.add_argument("--expect", action="store_true", help="compare counts with the accepted numbers (EXPECT)")
     a = ap.parse_args()
     cohort = pd.read_csv(a.cohort, dtype={"tusz_split": str, "tuab_split": str}, keep_default_na=False)
     cohort["label"] = cohort["label"].replace("", None)
+    cpath = Path(a.conflicts) if a.conflicts else Path(a.cohort).with_name("label_conflicts.csv")
+    conflicts = pd.read_csv(cpath, dtype=str) if cpath.is_file() else None
+    print(f"conflict check: {'on, ' + str(conflicts.pid.nunique()) + ' patients' if conflicts is not None else 'off (no label_conflicts.csv)'}")
     s = make_splits(cohort)
-    check(s, cohort)
+    check(s, cohort, conflicts)
     write(s, a.out)
     found = counts(s, cohort)
     for k, v in found.items():
