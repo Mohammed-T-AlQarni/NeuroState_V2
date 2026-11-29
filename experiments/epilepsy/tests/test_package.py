@@ -69,8 +69,9 @@ def _small_cohort(root):
     add(20, "tusz_y", "epilepsy", tusz_split="train", seconds=300, seizure=(100, 110, "seiz"))
     add(21, "tuab_train", "normal_eeg")
     add(22, "tuab_eval", "normal_eeg")
-    add(23, "tusz_seiz", None, tusz_split="dev", seconds=120, seizure=(20, 30, "seiz"))
-    ext = write_emotiv_csv(root / "signal-1.csv.gz", seconds=90)
+    # stage 1 and the external set also skip the first 60 s: the seizure lies after it, the CSV is long enough
+    add(23, "tusz_seiz", None, tusz_split="dev", seconds=150, seizure=(80, 90, "seiz"))
+    ext = write_emotiv_csv(root / "signal-1.csv.gz", seconds=150)
     rows.append(dict(pid="ng0001", group="nigeria", label="epilepsy", source="Nigeria", tusz_split="", tuab_split="",
                      has_tuab_normal=False, n_recordings=1))
     recs.append(dict(pid="ng0001", group="nigeria", role="diag", split="", ses="s001", tok="t000", year=None,
@@ -98,6 +99,7 @@ def test_end_to_end_build(tmp_path):
             continue
         z = np.load(out / "windows19" / row.group / f"{row.pid}.npz")
         assert set(z.files) == {"x", "x_ms", "start_s"} and z["x"].shape == (15, 19, 512)
+        assert z["start_s"].min() >= 60.0 and np.abs(z["x"].astype(np.float32)).max() <= 800.0
     # TUSZ Y patient: windows around the seizure (40-170 s) removed before the cap
     p = cohort.pid[cohort.group == "tusz_y"].iloc[0]
     s = np.load(out / "windows19" / "tusz_y" / f"{p}.npz")["start_s"]
@@ -108,6 +110,13 @@ def test_end_to_end_build(tmp_path):
         assert set(z.files) == {"x", "y", "start_s"} and z["y"].dtype == np.int8 and z["y"].sum() > 0
     pinfo = json.loads((out / "PACKAGE_INFO.json").read_text())
     assert pinfo["preprocessing"]["minutes"] == 1 and pinfo["preprocessing"]["missing"] == "drop"
+    pp, sw = pinfo["preprocessing"], pinfo["seizure_windows"]
+    assert pp["skip_start_s"] == 60.0 and pp["clip_uv"] == 800.0 and pp["ptp_uv"] is None
+    assert sw["skip_start_s"] == 60.0 and sw["clip_uv"] == 800.0 and sw["ptp_uv"] is None
+    assert pinfo["stats"]["windows"]["tuep_epi"]["windows_start_skip"] == 5 * 15
+    assert "share_samples_clipped" in pinfo["stats"]["windows"]["tuep_epi"]
+    for p in cohort.pid[cohort.tusz_split != ""]:
+        assert np.load(out / "seizure" / f"{p}.npz")["start_s"].min() >= 60.0
     assert pinfo["stats"]["windows"]["tusz_y"]["windows_seizure"] > 0
     assert (out / "splits" / "t1_r2_f4_val.csv").exists()
     assert (tmp_path / "work" / "recordings.csv").exists()     # local working file, not in the package

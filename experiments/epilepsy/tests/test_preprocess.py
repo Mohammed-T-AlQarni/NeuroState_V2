@@ -27,7 +27,9 @@ def test_map_channels_le_and_extra():
 
 @pytest.fixture
 def settings():
-    return P.Settings(minutes=2)          # team defaults otherwise: interpolate 1-2, 300 uV, photic removal
+    # team defaults (interpolate 1-2, clip 800 uV, photic removal), except the 60 s start skip, which has its own
+    # tests: the other rules are checked from second 0 of the short synthetic files
+    return P.Settings(minutes=2, skip_start_s=0)
 
 
 @pytest.mark.parametrize("suffix", ["-LE", "-REF"])
@@ -58,22 +60,73 @@ def test_bands_differ_but_aligned(tmp_path, settings):
     assert res.x.shape == res.x_ms.shape
 
 
-def test_amplitude_rejection(tmp_path, settings):
+def test_no_amplitude_rejection_by_default(tmp_path, settings):
+    # 29 Nov: a 500 uV artefact no longer drops its window
     edf = write_tuh_edf(tmp_path / edf_name(fake_pid(3)), seconds=600, spike_at=(30.0, 0))
     res = P.process_patient([{"path": str(edf)}], settings)
-    assert res.n_windows == 30
-    assert 28.0 not in set(res.start_s.tolist())                 # the window with the 500 uV artefact
-    assert res.stats["windows_bad_amplitude"] >= 1
+    assert res.n_windows == 30 and 28.0 in set(res.start_s.tolist())
+    assert res.stats["windows_bad_amplitude"] == 0
 
 
-def test_amplitude_limit_300(tmp_path, settings):
-    # diagnosis windows: a 200 uV burst is kept, a 400 uV burst is dropped (limit 300 uV peak-to-peak)
+def test_optional_amplitude_limit_300(tmp_path):
+    # the 28 Nov rule is still available as an option: a 200 uV burst is kept, a 400 uV burst is dropped
+    st = P.Settings(minutes=2, skip_start_s=0, ptp_uv=300)
     e1 = write_tuh_edf(tmp_path / edf_name(fake_pid(14)), seconds=300, spike_at=(30.0, 0), spike_uv=200)
     e2 = write_tuh_edf(tmp_path / edf_name(fake_pid(15)), seconds=300, spike_at=(30.0, 0), spike_uv=400)
-    r1 = P.process_patient([{"path": str(e1)}], settings)
-    r2 = P.process_patient([{"path": str(e2)}], settings)
+    r1 = P.process_patient([{"path": str(e1)}], st)
+    r2 = P.process_patient([{"path": str(e2)}], st)
     assert 28.0 in set(r1.start_s.tolist()) and r1.stats["windows_bad_amplitude"] == 0
     assert 28.0 not in set(r2.start_s.tolist()) and r2.stats["windows_bad_amplitude"] >= 1
+
+
+def test_clip_800_keeps_the_window(tmp_path, settings):
+    # a 2,400 uV peak-to-peak burst (+/- 1,200 uV) is clipped to +/- 800 uV and its window is kept
+    edf = write_tuh_edf(tmp_path / edf_name(fake_pid(22)), seconds=300, spike_at=(30.0, 0), spike_uv=2400)
+    res = P.process_patient([{"path": str(edf)}], settings)
+    assert res.n_windows == 30 and 28.0 in set(res.start_s.tolist())
+    i = res.start_s.tolist().index(28.0)
+    w = res.x[i].astype(np.float32)
+    assert np.abs(w).max() <= 800.0 and np.isclose(np.abs(w).max(), 800.0, atol=1.0)   # reached and clipped
+    for arr in (res.x, res.x_ms, res.x10, res.x10_ms):
+        assert np.abs(arr.astype(np.float32)).max() <= 800.0
+    assert res.stats["samples_clipped"] > 0 and res.stats["windows_bad_amplitude"] == 0
+    assert 0 < res.stats["samples_clipped"] < res.stats["samples_clean"]
+    # clip off: the burst passes through above 800 uV
+    r2 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, skip_start_s=0, clip_uv=None))
+    assert np.abs(r2.x.astype(np.float32)).max() > 800.0 and r2.stats["samples_clipped"] == 0
+
+
+def test_clip_helper():
+    a = np.array([[-1200.0, -800.0, 0.0, 799.9, 1200.0]])
+    assert P.clip(a, 800.0) == 2 and a.tolist() == [[-800.0, -800.0, 0.0, 799.9, 800.0]]
+    b = np.array([1200.0])
+    assert P.clip(b, None) == 0 and b[0] == 1200.0
+
+
+def test_first_60_s_never_used(tmp_path):
+    edf = write_tuh_edf(tmp_path / edf_name(fake_pid(23)), seconds=300)
+    res = P.process_patient([{"path": str(edf)}], P.Settings(minutes=10))   # defaults: skip 60 s
+    assert res.start_s.min() == 60.0 and res.n_windows == 60                # 75 windows minus the first 15
+    assert res.stats["windows_start_skip"] == 15 and res.stats["windows_seen"] == 75
+    # a flat start inside the first minute is not counted as flat: it is skipped first
+    z = write_tuh_edf(tmp_path / edf_name(fake_pid(24)), seconds=300, zero_start_s=6)
+    rz = P.process_patient([{"path": str(z)}], P.Settings(minutes=10))
+    assert rz.stats["windows_flat"] == 0 and rz.n_windows == 60
+    # a recording of 1-2 minutes keeps only what lies after the first minute
+    short = write_tuh_edf(tmp_path / edf_name(fake_pid(25)), seconds=80)
+    rs = P.process_patient([{"path": str(short)}], P.Settings(minutes=10))
+    assert rs.n_windows == 5 and rs.start_s.min() == 60.0
+
+
+def test_no_cap_count_only(tmp_path):
+    a = write_tuh_edf(tmp_path / edf_name(fake_pid(26), 1), seconds=300)
+    b = write_tuh_edf(tmp_path / edf_name(fake_pid(26), 2), seconds=200)
+    recs = [{"path": str(p)} for p in (a, b)]
+    full = P.process_patient(recs, P.Settings(minutes=None))
+    cnt = P.process_patient(recs, P.Settings(minutes=None), keep_arrays=False)
+    assert full.n_windows == 60 + 35 and cnt.n_windows == 0 and cnt.x is None
+    assert cnt.stats == full.stats and cnt.stats["windows_kept"] == 95
+    assert cnt.stats["recordings_read"] == 2
 
 
 def test_whole_recording_flat_electrode_is_interpolated(tmp_path, settings):
@@ -94,12 +147,12 @@ def test_three_missing_or_flat_electrodes_drop_the_recording(tmp_path, settings)
         res = P.process_patient([{"path": str(e)}], settings)
         assert res.n_windows == 0 and res.stats["skip_too_many_missing"] == 1
     e3 = write_tuh_edf(tmp_path / edf_name(fake_pid(18)), seconds=300, drop=("CZ",), flat=("F4",))
-    res = P.process_patient([{"path": str(e3)}], P.Settings(minutes=2, ptp_uv=1000))
+    res = P.process_patient([{"path": str(e3)}], P.Settings(minutes=2, skip_start_s=0))
     assert res.n_windows == 30 and res.stats["electrodes_interpolated"] == 2
 
 
 def test_photic_windows_dropped_only_when_active(tmp_path):
-    st = P.Settings(minutes=10)                    # look at every window of the 5-minute file
+    st = P.Settings(minutes=10, skip_start_s=0)    # look at every window of the 5-minute file
     stim = write_tuh_edf(tmp_path / edf_name(fake_pid(19)), seconds=300, photic=(100, 130))
     idle = write_tuh_edf(tmp_path / edf_name(fake_pid(20)), seconds=300, photic="idle")
     none = write_tuh_edf(tmp_path / edf_name(fake_pid(21)), seconds=300)
@@ -112,7 +165,7 @@ def test_photic_windows_dropped_only_when_active(tmp_path):
     assert r.stats["recordings_with_stimulation"] == 0 and r.n_windows == 75
     r = P.process_patient([{"path": str(none)}], st)
     assert r.stats["windows_photic"] == 0 and r.stats["recordings_with_photic_channel"] == 0
-    r = P.process_patient([{"path": str(stim)}], P.Settings(minutes=10, photic=False))
+    r = P.process_patient([{"path": str(stim)}], P.Settings(minutes=10, skip_start_s=0, photic=False))
     assert r.stats["windows_photic"] == 0 and r.n_windows == 75
 
 
@@ -140,10 +193,9 @@ def test_short_recording_skipped(tmp_path, settings):
 
 def test_missing_electrode_drop_or_interpolate(tmp_path):
     edf = write_tuh_edf(tmp_path / edf_name(fake_pid(5)), seconds=300, drop=("CZ",))
-    r1 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, missing="drop"))
+    r1 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, missing="drop", skip_start_s=0))
     assert r1.n_windows == 0 and r1.stats["skip_missing_electrode"] == 1
-    # the synthetic electrodes are unrelated sines, so the interpolated one sums to ~165 uV: loosen the limit here
-    r2 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, missing="interpolate", ptp_uv=1000))
+    r2 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, missing="interpolate", skip_start_s=0))
     assert r2.n_windows == 30 and r2.x.shape[1] == 19 and r2.stats["recordings_interpolated"] == 1
     assert np.isfinite(r2.x.astype(np.float32)).all()
 
@@ -152,17 +204,21 @@ def test_minutes_across_recordings(tmp_path):
     a = write_tuh_edf(tmp_path / edf_name(fake_pid(6), 1), seconds=80)     # 20 windows
     b = write_tuh_edf(tmp_path / edf_name(fake_pid(6), 2), seconds=300)
     c = write_tuh_edf(tmp_path / edf_name(fake_pid(6), 3), seconds=300)
-    res = P.process_patient([{"path": str(p)} for p in (a, b, c)], P.Settings(minutes=2, missing="drop"))
+    res = P.process_patient([{"path": str(p)} for p in (a, b, c)],
+                            P.Settings(minutes=2, missing="drop", skip_start_s=0))
     assert res.n_windows == 30
     assert res.stats["recordings_used"] == 2 and res.stats["recordings_read"] == 2  # third not opened
 
 
 def test_settings_defaults_are_the_team_decisions():
     s = P.Settings()
-    assert (s.minutes, s.missing, s.max_interp, s.ptp_uv, s.flat_uv, s.photic, s.photic_margin_s) == \
-        (5.0, "interpolate", 2, 300.0, 0.5, True, 10.0)
+    assert (s.missing, s.max_interp, s.ptp_uv, s.clip_uv, s.skip_start_s, s.flat_uv, s.photic, s.photic_margin_s) == \
+        ("interpolate", 2, None, 800.0, 60.0, 0.5, True, 10.0)
+    assert s.max_load_min == 62.0 and P.Settings(minutes=20).max_load_min == 62.0   # 3 x 20 + 2, whatever M is
     d = s.as_dict()
-    assert d["ptp_uv"] == 300.0 and d["photic_removal"] is True and d["max_interp"] == 2
+    assert d["ptp_uv"] is None and d["clip_uv"] == 800.0 and d["skip_start_s"] == 60.0
+    assert d["photic_removal"] is True and d["max_interp"] == 2 and d["max_load_min"] == 62.0
+    assert P.Settings(minutes=None).n_windows is None and P.Settings(minutes=15).n_windows == 225
     with pytest.raises(ValueError):
         P.Settings(minutes=5, missing="maybe")
     with pytest.raises(ValueError):
@@ -172,7 +228,7 @@ def test_settings_defaults_are_the_team_decisions():
 def test_emotiv_csv(tmp_path):
     p = write_emotiv_csv(tmp_path / "signal-1.csv.gz", seconds=120)
     res = P.process_patient([{"path": str(p)}], P.Settings(minutes=1, missing="drop"), kind="emotiv")
-    assert res.x is None
+    assert res.x is None and res.start_s.min() == 60.0          # the start skip applies to every recording
     assert res.x10.shape == (15, 10, 512) and res.x10.dtype == np.float16
     assert np.allclose(dominant_freq(res.x10), 2 + np.arange(10), atol=0.3)
     assert np.abs(res.x10.astype(np.float32).mean(axis=1)).max() < 0.05
@@ -197,7 +253,7 @@ def test_window_mask_margin():
 def test_seizure_cut_before_minute_cap(tmp_path):
     edf = write_tuh_edf(tmp_path / edf_name(fake_pid(8)), seconds=600)
     write_csv_bi(edf, [(100, 110, "seiz")])
-    st = P.Settings(minutes=5, missing="drop")
+    st = P.Settings(minutes=5, missing="drop", skip_start_s=0)
     res = P.process_patient([{"path": str(edf), "seizures": SC.intervals_for_edf(edf)}], st)
     assert res.n_windows == 75                                   # still 5 minutes after the cut
     s = res.start_s
@@ -208,7 +264,19 @@ def test_seizure_cut_before_minute_cap(tmp_path):
 def test_seizure_windows_labels(tmp_path):
     edf = write_tuh_edf(tmp_path / edf_name(fake_pid(9)), seconds=300)
     write_csv_bi(edf, [(100, 110, "seiz")])
-    x, y, start, st = P.seizure_windows([{"path": str(edf), "seizures": SC.intervals_for_edf(edf)}], "drop", 1000.0)
+    recs = [{"path": str(edf), "seizures": SC.intervals_for_edf(edf)}]
+    x, y, start, st = P.seizure_windows(recs, "drop", skip_start_s=0)
     assert x.shape[1:] == (19, 512) and x.dtype == np.float16 and y.dtype == np.int8
     assert sorted(start[y == 1].tolist()) == [100.0, 104.0, 108.0]   # >= half of the window inside
     assert len(y) == 75 and st["windows_ambiguous"] == 0
+
+
+def test_seizure_windows_skip_and_clip(tmp_path):
+    # stage 1 defaults (29 Nov): first 60 s skipped, every sample clipped at +/- 800 uV, no window dropped for amplitude
+    edf = write_tuh_edf(tmp_path / edf_name(fake_pid(27)), seconds=300, spike_at=(150.0, 3), spike_uv=2400)
+    write_csv_bi(edf, [(100, 110, "seiz")])
+    x, y, start, st = P.seizure_windows([{"path": str(edf), "seizures": SC.intervals_for_edf(edf)}], "drop")
+    assert start.min() == 60.0 and len(y) == 60 and st["windows_start_skip"] == 15
+    assert 148.0 in start.tolist() and st["windows_bad"] == 0          # the burst's window is kept ...
+    assert np.abs(x.astype(np.float32)).max() <= 800.0 and st["samples_clipped"] > 0   # ... and clipped
+    assert sorted(start[y == 1].tolist()) == [100.0, 104.0, 108.0]

@@ -157,7 +157,10 @@ def test_package_info(pkg):
     pp = info["preprocessing"]
     assert pp["sfreq"] == 128 and pp["window_samples"] == 512 and pp["dtype"] == "float16"
     assert pp["channels19"] == fd.CH19 and pp["channels10"] == fd.CH10
-    assert pp["ptp_uv"] == 300.0 and pp["missing"] == "interpolate" and pp["photic_removal"] is True
+    assert pp["ptp_uv"] is None and pp["clip_uv"] == 800.0 and pp["skip_start_s"] == 60.0
+    assert pp["missing"] == "interpolate" and pp["photic_removal"] is True
+    for p in (pkg / "windows19").rglob("*.npz"):                # the first minute is never used
+        assert np.load(p)["start_s"].min() >= 60.0
 
 
 def test_same_seed_same_package(pkg, tmp_path):

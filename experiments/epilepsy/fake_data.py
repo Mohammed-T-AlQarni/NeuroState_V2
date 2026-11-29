@@ -188,7 +188,8 @@ def write_package(out, seed=0):
     meta = []
     for row in pat.itertuples():
         n_win = int(rng.integers(30, 61))  # 2-4 minutes of windows
-        start = (np.arange(n_win) * WIN / SFREQ + float(rng.integers(0, 60))).astype(np.float32)
+        # the real package never uses the first 60 s of a recording (29 Nov), so start_s >= 60
+        start = (np.arange(n_win) * WIN / SFREQ + 60.0 + float(rng.integers(0, 60))).astype(np.float32)
         info = {"pid": row.pid, "group": row.group, "source": row.source, "n_windows": n_win,
                 "minutes": round(n_win * 4 / 60, 2), "age": int(rng.integers(18, 80)),
                 "sex": str(rng.choice(["F", "M"])), "year": int(rng.integers(2002, 2018)),
@@ -226,8 +227,10 @@ def write_package(out, seed=0):
                               "reference": "average", "channels19": CH19, "channels10": CH10,
                               "band_x_hz": list(BAND_X), "band_x_ms_hz": list(BAND_MS),
                               "dtype": "float16", "units": "uV", "channels10_reference": "average of the 10 channels",
-                              # the real package's cleaning settings (team decisions 28 Nov), for the same keys
-                              "minutes": 5.0, "missing": "interpolate", "max_interp": 2, "ptp_uv": 300.0,
+                              # the real package's cleaning settings (team decisions 28-29 Nov), for the same
+                              # keys; minutes is a placeholder until the cap M is recorded after PC1/05
+                              "minutes": 5.0, "missing": "interpolate", "max_interp": 2, "ptp_uv": None,
+                              "clip_uv": 800.0, "skip_start_s": 60.0, "max_load_min": 62.0,
                               "flat_uv": 0.5, "photic_removal": True, "photic_margin_s": 10.0,
                               "seizure_margin_s": 60.0}}
     with open(out / "PACKAGE_INFO.json", "w") as f:

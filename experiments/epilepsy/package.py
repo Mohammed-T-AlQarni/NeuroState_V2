@@ -4,10 +4,12 @@ Steps, in order: labels.py (labels.csv, meta.csv) -> splits.py (splits/) -> prep
 (windows19/, windows10/, seizure/) -> meta.csv window counts -> PACKAGE_INFO.json -> MANIFEST.sha256.
 One recording set (patient) per process, all CPU cores by default.
 
-Build (PC1 only, needs the raw TUH files). Defaults = the team decisions of 28 Nov: 5 clean minutes per patient,
-1-2 missing / flat electrodes interpolated (3+ dropped), 300 uV diagnosis windows / 1,000 uV stage 1, flat 0.5 uV,
-photic stimulation +/- 10 s removed; all of them are written into PACKAGE_INFO.json:
-    python -m experiments.epilepsy.package --out %NS_DATA% --work %NS_WORKSPACE%\\epilepsy\\work ^
+Build (PC1 only, needs the raw TUH files). Defaults = the team decisions of 28-29 Nov: the first 60 s of every
+recording skipped, every sample clipped at +/- 800 uV (no amplitude rejection; diagnosis and stage 1), 1-2 missing /
+flat electrodes interpolated (3+ dropped), flat 0.5 uV, photic stimulation +/- 10 s removed, each recording read up
+to 62 minutes; the clean minutes per patient (--minutes) is the cap M recorded in shared/DECISIONS.md after PC1/05.
+All of them are written into PACKAGE_INFO.json:
+    python -m experiments.epilepsy.package --out %NS_DATA% --work %NS_WORKSPACE%\\epilepsy\\work --minutes M ^
         [--groups tuep_epi,tuep_ctrl,seizure] [--workers 10] [--expect]
 
 Verify a copied package (every PC, after the SSD arrives):
@@ -37,7 +39,7 @@ from experiments.epilepsy import splits as S
 
 DIAG_GROUPS = ["tuep_epi", "tuep_ctrl", "tueg_y", "tusz_y", "tuab_train", "tuab_eval", "nigeria", "guinea_bissau"]
 ALL_GROUPS = DIAG_GROUPS + ["seizure"]       # "seizure" = stage 1 windows of the TUSZ splits
-DEFAULT_SEIZURE_PTP_UV = 1000.0              # stage 1: only extreme artefacts (seizures often exceed 150 uV)
+DEFAULT_SEIZURE_PTP_UV = None                # 29 Nov: no amplitude rejection in stage 1 either (was 1,000 uV)
 
 
 # ----------------------------------------------------------------------------------------------- manifest
@@ -98,7 +100,8 @@ def _diag_task(task, loader=None):
 
 
 def _seizure_task(task, loader=None):
-    x, y, start, st = P.seizure_windows(task["recordings"], task["missing"], task["ptp_uv"], loader=loader)
+    x, y, start, st = P.seizure_windows(task["recordings"], task["missing"], task["ptp_uv"], loader=loader,
+                                        clip_uv=task["clip_uv"], skip_start_s=task["skip_start_s"])
     if x is not None:
         p = Path(task["out"]) / "seizure" / f"{task['pid']}.npz"
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -162,6 +165,7 @@ def build_tasks(cohort, recs, splits, out, settings: P.Settings, groups, interva
         for pid, rs in sz.groupby("pid"):
             rs = rs.sort_values(["ses", "tok"])
             stage1.append(dict(pid=pid, out=str(out), missing=settings.missing, ptp_uv=seizure_ptp_uv,
+                               clip_uv=settings.clip_uv, skip_start_s=settings.skip_start_s,
                                recordings=[dict(path=r.path, seizures=seiz(r.path)) for r in rs.itertuples()]))
     return diag, stage1
 
@@ -177,11 +181,14 @@ def aggregate(results, target_windows=None):
         for k, v in r["stats"].items():
             agg[r["group"]][k] += v
     out = {g: dict(v) for g, v in sorted(agg.items())}
-    for v in out.values():   # shares of the windows looked at
+    for v in out.values():   # shares of the windows looked at, and of the samples clipped
         seen = v.get("windows_seen") or 0
-        for k in ("windows_photic", "windows_bad_amplitude", "windows_flat", "windows_seizure"):
+        for k in ("windows_start_skip", "windows_photic", "windows_bad_amplitude", "windows_flat", "windows_seizure"):
             if k in v and seen:
                 v[f"share_{k}"] = round(v[k] / seen, 4)
+        samples = v.get("samples_clean") or v.get("samples") or 0
+        if samples and "samples_clipped" in v:
+            v["share_samples_clipped"] = round(v["samples_clipped"] / samples, 6)
     return out
 
 
@@ -232,7 +239,9 @@ def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, 
     pinfo = dict(fake=False, code_commit=_code_commit(), date=datetime.now().isoformat(timespec="seconds"),
                  groups_built=list(groups), counts_per_group=cohort.group.value_counts().to_dict(),
                  split_counts=found, expect_mismatches=mismatches, preprocessing=settings.as_dict(),
-                 seizure_windows=dict(ptp_uv=seizure_ptp_uv, min_overlap=0.5, flat_uv=P.DEFAULT_FLAT_UV),
+                 seizure_windows=dict(ptp_uv=seizure_ptp_uv, clip_uv=settings.clip_uv,
+                                      skip_start_s=settings.skip_start_s, minute_cap=None, min_overlap=0.5,
+                                      flat_uv=P.DEFAULT_FLAT_UV),
                  seizure_margin_s=settings.seizure_margin_s, stage1_intervals_file=bool(intervals_csv),
                  stats=stats, workers=workers,
                  seconds=dict(labels_splits=round(t1 - t0, 1), windows=round(t2 - t1, 1), seizure=round(t3 - t2, 1)),
@@ -251,16 +260,24 @@ def main():
     ap.add_argument("--root", default=r"G:\NeuroState")
     ap.add_argument("--out", help="new, empty package folder (NS_DATA)")
     ap.add_argument("--work", help="local working folder (cohort, recordings, conflicts)")
-    ap.add_argument("--minutes", type=float, default=5.0, help="clean minutes per patient (default 5)")
+    ap.add_argument("--minutes", type=float, required=False, default=None,
+                    help="clean minutes per patient: the cap M recorded in shared/DECISIONS.md (required for a build)")
     ap.add_argument("--missing", choices=["drop", "interpolate"], default="interpolate",
                     help="interpolate 1-2 missing / flat electrodes, drop 3+ (default); or drop any")
     ap.add_argument("--max-interp", type=int, default=P.DEFAULT_MAX_INTERP)
     ap.add_argument("--groups", default=",".join(ALL_GROUPS), help=f"comma list of {ALL_GROUPS}")
-    ap.add_argument("--ptp-uv", type=float, default=P.DEFAULT_PTP_UV)
+    ap.add_argument("--ptp-uv", type=float, default=P.DEFAULT_PTP_UV,
+                    help="peak-to-peak window rejection in uV (default off, decision 29 Nov)")
+    ap.add_argument("--clip-uv", type=float, default=P.DEFAULT_CLIP_UV, help="clip every sample (default 800 uV)")
+    ap.add_argument("--skip-start", type=float, default=P.DEFAULT_SKIP_START_S,
+                    help="seconds skipped at the start of every recording (default 60)")
+    ap.add_argument("--max-load-min", type=float, default=P.DEFAULT_MAX_LOAD_MIN,
+                    help="minutes read from each recording (default 62)")
     ap.add_argument("--flat-uv", type=float, default=P.DEFAULT_FLAT_UV)
     ap.add_argument("--no-photic", action="store_true", help="keep photic-stimulation windows (not the decision)")
     ap.add_argument("--photic-margin", type=float, default=P.DEFAULT_PHOTIC_MARGIN_S)
-    ap.add_argument("--seizure-ptp-uv", type=float, default=DEFAULT_SEIZURE_PTP_UV)
+    ap.add_argument("--seizure-ptp-uv", type=float, default=DEFAULT_SEIZURE_PTP_UV,
+                    help="stage 1 peak-to-peak rejection in uV (default off, decision 29 Nov)")
     ap.add_argument("--intervals", help="CSV path,start_s,stop_s of extra seizure intervals (stage 1 detector)")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--expect", action="store_true")
@@ -275,15 +292,16 @@ def main():
         n = sum(1 for _ in open(Path(a.verify) / "MANIFEST.sha256"))
         print(f"verify OK: {n} files match MANIFEST.sha256")
         return
-    if not (a.out and a.work):
-        ap.error("a build needs --out and --work")
+    if not (a.out and a.work and a.minutes):
+        ap.error("a build needs --out, --work and --minutes (the cap M from shared/DECISIONS.md)")
     for p in (a.out, a.work):
         L._guard(p, a.root)
     groups = [g.strip() for g in a.groups.split(",") if g.strip()]
     bad = set(groups) - set(ALL_GROUPS)
     if bad:
         ap.error(f"unknown groups: {sorted(bad)}")
-    st = P.Settings(minutes=a.minutes, missing=a.missing, ptp_uv=a.ptp_uv, flat_uv=a.flat_uv,
+    st = P.Settings(minutes=a.minutes, missing=a.missing, ptp_uv=a.ptp_uv, clip_uv=a.clip_uv,
+                    skip_start_s=a.skip_start, max_load_min=a.max_load_min, flat_uv=a.flat_uv,
                     max_interp=a.max_interp, photic=not a.no_photic, photic_margin_s=a.photic_margin)
     run(a.root, a.out, a.work, st, groups, a.workers, a.expect, a.intervals, a.seizure_ptp_uv)
 

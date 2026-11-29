@@ -9,14 +9,18 @@ One code path for all TUH recordings:
   3. average reference, resample to 128 Hz;
   4. two bands from the same cleaned signal (as experiments/prep.py): x = 1-40 Hz (deep models), x_ms = 2-20 Hz
      (microstates);
-  5. 4-s windows (19 x 512), no overlap; drop windows with a channel peak-to-peak above `ptp_uv` (300 uV, after
-     filtering) or a flat channel (SD below `flat_uv` = 0.5 uV in any 1-s piece), checked both BEFORE the average
-     reference (which would hide a flat electrode) and after it on the filtered signal (which catches stretches
-     where every electrode carries the same signal);
+  5. 4-s windows (19 x 512), no overlap; the first `skip_start_s` (60 s, team decision 29 Nov) of every recording
+     is never used; drop windows with a flat channel (SD below `flat_uv` = 0.5 uV in any 1-s piece), checked both
+     BEFORE the average reference (which would hide a flat electrode) and after it on the filtered signal (which
+     catches stretches where every electrode carries the same signal); every sample is then CLIPPED at
+     +/- `clip_uv` (800 uV, team decision 29 Nov, as the standard TUH preprocessing) and no window is dropped for
+     amplitude (`ptp_uv`, the 28 Nov peak-to-peak rejection, is still available as an option, default off).
+     The clip is applied after the band-pass filter, so a constant electrode offset is never clipped;
   6. drop windows overlapping a seizure +/- 60 s (seizure_cut.py) and, where the file has a photic channel, every
      window during photic stimulation +/- 10 s;
-  7. keep the first N clean minutes per patient, going through the recordings in session order from the start of
-     each recording; recordings under 1 minute are skipped;
+  7. keep the first N clean minutes per patient (one equal cap M for every patient, team decision 29 Nov; `minutes`
+     None = no cap, for minutes_report.py), going through the recordings in session order from the start of each
+     recording; each recording is read up to `max_load_min` (62 minutes); recordings under 1 minute are skipped;
   8. a 10-channel copy (F7 F3 F4 F8 T3 T4 T5 T6 O1 O2) of the same windows, re-referenced to the average of those 10
      channels so that it matches the Nigeria / Guinea-Bissau data, which only have these 10 of the 19;
   9. stored as float16 microvolts, with start_s (seconds from the start of the recording) per window.
@@ -43,8 +47,11 @@ CH10 = ["F7", "F3", "F4", "F8", "T3", "T4", "T5", "T6", "O1", "O2"]
 IDX10 = [CH19.index(c) for c in CH10]
 BAND_X, BAND_MS = (1.0, 40.0), (2.0, 20.0)
 ALIAS = {"T7": "T3", "T8": "T4", "P7": "T5", "P8": "T6"}
-DEFAULT_PTP_UV = 300.0         # team decision 28 Nov (diagnosis windows); stage 1 uses 1,000 uV (package.py)
-DEFAULT_FLAT_UV = 0.5          # experiments/tuep_curve/prep_clean.py (24 Nov): channel SD < 0.5 uV = flat
+DEFAULT_PTP_UV = None          # 29 Nov: no amplitude rejection (was 300 uV on 28 Nov); a number turns it back on
+DEFAULT_CLIP_UV = 800.0        # team decision 29 Nov: clip every sample at +/- 800 uV (diagnosis and stage 1)
+DEFAULT_SKIP_START_S = 60.0    # team decision 29 Nov: the first minute of every recording is never used
+DEFAULT_MAX_LOAD_MIN = 62.0    # read at most 3 x 20 + 2 minutes of each recording (PC1/05)
+DEFAULT_FLAT_UV = 0.5         # experiments/tuep_curve/prep_clean.py (24 Nov): channel SD < 0.5 uV = flat
 DEFAULT_MAX_INTERP = 2         # team decision 28 Nov: 1-2 missing / flat electrodes interpolated, 3+ dropped
 WHOLE_FLAT_SHARE = 0.95        # an electrode flat in >= 95% of its 1-s pieces counts as flat for the whole recording
 DEFAULT_PHOTIC_MARGIN_S = 10.0 # team decision 28 Nov: photic stimulation +/- 10 s removed
@@ -73,12 +80,14 @@ def map_channels(ch_names) -> tuple[dict, list]:
 
 @dataclass
 class Settings:
-    minutes: float = 5.0             # clean minutes per patient (team decision 28 Nov)
+    minutes: float | None = 5.0      # clean minutes per patient: the cap M (set from PC1/05); None = no cap
     missing: str = "interpolate"     # "interpolate" (up to max_interp, else drop) | "drop" (team decision: interpolate)
-    ptp_uv: float = DEFAULT_PTP_UV
+    ptp_uv: float | None = DEFAULT_PTP_UV     # peak-to-peak rejection; None = off (29 Nov)
+    clip_uv: float | None = DEFAULT_CLIP_UV   # clip every sample at +/- clip_uv; None = off
+    skip_start_s: float = DEFAULT_SKIP_START_S
     flat_uv: float = DEFAULT_FLAT_UV
     seizure_margin_s: float = seizure_cut.MARGIN_S
-    max_load_min: float | None = None   # read at most this much of each recording; default 3 x minutes + 2
+    max_load_min: float | None = DEFAULT_MAX_LOAD_MIN   # read at most this much of each recording
     max_interp: int = DEFAULT_MAX_INTERP
     photic: bool = True              # remove photic-stimulation windows where a photic channel exists
     photic_margin_s: float = DEFAULT_PHOTIC_MARGIN_S
@@ -86,24 +95,29 @@ class Settings:
     def __post_init__(self):
         if self.missing not in ("drop", "interpolate"):
             raise ValueError("missing must be 'drop' or 'interpolate'")
-        if not self.minutes or self.minutes <= 0:
-            raise ValueError("minutes must be > 0")
+        if self.minutes is not None and not self.minutes > 0:
+            raise ValueError("minutes must be > 0 (or None for no cap)")
         if self.max_load_min is None:
-            self.max_load_min = 3 * self.minutes + 2
+            self.max_load_min = DEFAULT_MAX_LOAD_MIN
+        if self.skip_start_s < 0:
+            raise ValueError("skip_start_s must be >= 0")
 
     def init_args(self) -> dict:
         """Constructor arguments (a picklable dict for worker processes)."""
-        return dict(minutes=self.minutes, missing=self.missing, ptp_uv=self.ptp_uv, flat_uv=self.flat_uv,
+        return dict(minutes=self.minutes, missing=self.missing, ptp_uv=self.ptp_uv, clip_uv=self.clip_uv,
+                    skip_start_s=self.skip_start_s, flat_uv=self.flat_uv,
                     seizure_margin_s=self.seizure_margin_s, max_load_min=self.max_load_min,
                     max_interp=self.max_interp, photic=self.photic, photic_margin_s=self.photic_margin_s)
 
     @property
-    def n_windows(self) -> int:
-        return int(round(self.minutes * 60 / WIN_S))
+    def n_windows(self) -> int | None:
+        return None if self.minutes is None else int(round(self.minutes * 60 / WIN_S))
 
     def as_dict(self):
         return dict(minutes=self.minutes, missing=self.missing, max_interp=self.max_interp,
-                    whole_recording_flat_share=WHOLE_FLAT_SHARE, ptp_uv=self.ptp_uv, flat_uv=self.flat_uv,
+                    whole_recording_flat_share=WHOLE_FLAT_SHARE, ptp_uv=self.ptp_uv, clip_uv=self.clip_uv,
+                    clip_applied="after the band-pass filter, every stored sample", skip_start_s=self.skip_start_s,
+                    flat_uv=self.flat_uv,
                     flat_piece_s=1.0, photic_removal=self.photic, photic_margin_s=self.photic_margin_s,
                     seizure_margin_s=self.seizure_margin_s, max_load_min=self.max_load_min, sfreq=SFREQ,
                     window_s=WIN_S, window_samples=WIN, overlap=0, reference="average",
@@ -254,9 +268,23 @@ def to_windows(x):
 
 
 def amplitude_ok(w, ptp_uv):
-    """[n, C, T] -> bool [n]: no channel above ptp_uv peak-to-peak (flat channels: flat_windows)."""
+    """[n, C, T] -> bool [n]: no channel above ptp_uv peak-to-peak (flat channels: flat_windows).
+    ptp_uv None = no amplitude rejection (team decision 29 Nov): every window passes."""
+    if ptp_uv is None:
+        return np.ones(len(w), bool)
     ptp = w.max(axis=2) - w.min(axis=2)
     return ptp.max(axis=1) <= ptp_uv
+
+
+def clip(w, clip_uv):
+    """Clip every sample at +/- clip_uv, in place on a float array (None = off). Returns the number of samples
+    that were outside the range."""
+    if clip_uv is None or w is None or w.size == 0:
+        return 0
+    n = int((np.abs(w) > clip_uv).sum())
+    if n:
+        np.clip(w, -clip_uv, clip_uv, out=w)
+    return n
 
 
 def rereference10(w19):
@@ -284,20 +312,23 @@ def _new_stats():
     return dict(recordings_listed=0, recordings_read=0, recordings_used=0, skip_under_1_min=0,
                 skip_missing_electrode=0, skip_too_many_missing=0, skip_too_few_electrodes=0, skip_error=0,
                 recordings_interpolated=0, electrodes_interpolated=0, recordings_with_photic_channel=0,
-                recordings_with_stimulation=0, windows_seen=0, windows_flat=0, windows_bad_amplitude=0,
-                windows_photic=0, windows_seizure=0, windows_clean=0, windows_kept=0)
+                recordings_with_stimulation=0, windows_seen=0, windows_start_skip=0, windows_flat=0,
+                windows_bad_amplitude=0, windows_photic=0, windows_seizure=0, windows_clean=0, windows_kept=0,
+                samples_clean=0, samples_clipped=0)
 
 
-def process_patient(recordings, settings: Settings, kind="edf", loader=None) -> PatientResult:
+def process_patient(recordings, settings: Settings, kind="edf", loader=None, keep_arrays=True) -> PatientResult:
     """recordings: list of dicts {path, seizures: [(start_s, stop_s), ...]} in session order.
-    kind: "edf" (TUH, 19 channels + 10-channel copy) or "emotiv" (external, 10 channels only)."""
+    kind: "edf" (TUH, 19 channels + 10-channel copy) or "emotiv" (external, 10 channels only).
+    keep_arrays=False only counts (minutes_report.py): no windows are kept in memory, the stats are the same.
+    samples_clean / samples_clipped: samples (1-40 Hz band) of the clean windows, and how many were clipped."""
     st = _new_stats()
-    need = settings.n_windows
+    need = settings.n_windows                      # None = no cap
     max_s = settings.max_load_min * 60 if settings.max_load_min else None
-    parts, sf0 = [], None
+    parts, sf0, have = [], None, 0
     for rec in recordings:
         st["recordings_listed"] += 1
-        if sum(len(p[2]) for p in parts) >= need:
+        if need is not None and have >= need:
             continue
         try:
             if kind == "edf":
@@ -321,46 +352,61 @@ def process_patient(recordings, settings: Settings, kind="edf", loader=None) -> 
         st["recordings_read"] += 1
         w, w_ms = to_windows(x), to_windows(x_ms)
         start = np.arange(len(w), dtype=np.float32) * WIN_S
+        late = start >= settings.skip_start_s          # the first minute is never used (29 Nov)
+        flat = (flat[: len(w)] | flat_pieces(w, settings.flat_uv)) & late   # on the unclipped signal
         amp = amplitude_ok(w, settings.ptp_uv)
-        flat = flat[: len(w)] | flat_pieces(w, settings.flat_uv)
-        ok = amp & ~flat
+        ok = late & amp & ~flat
         pho = seizure_cut.window_mask(start, photic, settings.photic_margin_s, WIN_S)
         seiz = seizure_cut.window_mask(start, rec.get("seizures") or [], settings.seizure_margin_s, WIN_S)
         st["windows_seen"] += len(w)
+        st["windows_start_skip"] += int((~late).sum())
         st["windows_flat"] += int(flat.sum())
-        st["windows_bad_amplitude"] += int((~amp & ~flat).sum())
+        st["windows_bad_amplitude"] += int((late & ~amp & ~flat).sum())
         st["windows_photic"] += int((ok & pho).sum())
         st["windows_seizure"] += int((ok & ~pho & seiz).sum())
         keep = np.flatnonzero(ok & ~pho & ~seiz)
         st["windows_clean"] += len(keep)
-        have = sum(len(p[2]) for p in parts)
-        keep = keep[: need - have]
+        st["samples_clean"] += int(len(keep) * w.shape[1] * w.shape[2])
+        st["samples_clipped"] += int((np.abs(w[keep]) > settings.clip_uv).sum()) if settings.clip_uv else 0
+        if need is not None:
+            keep = keep[: need - have]
         if len(keep):
-            parts.append((w[keep], w_ms[keep], start[keep]))
+            have += len(keep)
             st["recordings_used"] += 1
             sf0 = sf0 or fs
+            if keep_arrays:
+                parts.append((w[keep], w_ms[keep], start[keep]))
+    st["windows_kept"] = have
     res = PatientResult(sfreq_orig=sf0, stats=st)
     if not parts:
         return res
     w = np.concatenate([p[0] for p in parts])
     w_ms = np.concatenate([p[1] for p in parts])
     res.start_s = np.concatenate([p[2] for p in parts]).astype(np.float32)
-    st["windows_kept"] = len(res.start_s)
+    clip(w, settings.clip_uv)
+    clip(w_ms, settings.clip_uv)
     if kind == "edf":
         res.x, res.x_ms = w.astype(np.float16), w_ms.astype(np.float16)
-        res.x10, res.x10_ms = rereference10(w).astype(np.float16), rereference10(w_ms).astype(np.float16)
+        w10, w10_ms = rereference10(w), rereference10(w_ms)
+        clip(w10, settings.clip_uv)                    # every stored sample stays within +/- clip_uv
+        clip(w10_ms, settings.clip_uv)
+        res.x10, res.x10_ms = w10.astype(np.float16), w10_ms.astype(np.float16)
     else:
         res.x10, res.x10_ms = w.astype(np.float16), w_ms.astype(np.float16)
     return res
 
 
-def seizure_windows(recordings, missing: str, ptp_uv: float, loader=None, max_seconds=None, min_overlap=0.5):
-    """Stage 1 windows of TUSZ recordings: every window of the whole recording (no minute cap).
-    y = 1 when at least `min_overlap` of the window lies inside a seizure; windows with a smaller, non-zero overlap
-    are dropped (neither clearly seizure nor background). Windows above `ptp_uv` peak-to-peak or with a flat
-    channel are dropped. -> (x [n, 19, 512] float16, y int8, start_s float32, stats)."""
+def seizure_windows(recordings, missing: str, ptp_uv: float | None = DEFAULT_PTP_UV, loader=None, max_seconds=None,
+                    min_overlap=0.5, clip_uv: float | None = DEFAULT_CLIP_UV,
+                    skip_start_s: float = DEFAULT_SKIP_START_S):
+    """Stage 1 windows of TUSZ recordings: every window of the whole recording after the first `skip_start_s`
+    (no minute cap). y = 1 when at least `min_overlap` of the window lies inside a seizure; windows with a smaller,
+    non-zero overlap are dropped (neither clearly seizure nor background). Windows with a flat channel are dropped;
+    every sample is clipped at +/- clip_uv (29 Nov; `ptp_uv` rejection off by default).
+    -> (x [n, 19, 512] float16, y int8, start_s float32, stats)."""
     xs, ys, ss = [], [], []
-    st = dict(recordings_read=0, skipped=0, windows=0, windows_seizure=0, windows_ambiguous=0, windows_bad=0)
+    st = dict(recordings_read=0, skipped=0, windows=0, windows_seizure=0, windows_ambiguous=0, windows_bad=0,
+              windows_start_skip=0, samples=0, samples_clipped=0)
     for rec in recordings:
         try:
             raw = (loader or load_edf)(rec["path"], max_seconds)
@@ -371,16 +417,21 @@ def seizure_windows(recordings, missing: str, ptp_uv: float, loader=None, max_se
         st["recordings_read"] += 1
         w = to_windows(x)
         start = np.arange(len(w), dtype=np.float32) * WIN_S
+        late = start >= skip_start_s
         frac = seizure_cut.window_overlap(start, rec.get("seizures") or [], WIN_S)
         ok = amplitude_ok(w, ptp_uv) & ~(flat[: len(w)] | flat_pieces(w))
         amb = (frac > 0) & (frac < min_overlap)
-        keep = ok & ~amb
-        st["windows_bad"] += int((~ok).sum())
-        st["windows_ambiguous"] += int((ok & amb).sum())
+        keep = late & ok & ~amb
+        st["windows_start_skip"] += int((~late).sum())
+        st["windows_bad"] += int((late & ~ok).sum())
+        st["windows_ambiguous"] += int((late & ok & amb).sum())
         y = (frac >= min_overlap)[keep].astype(np.int8)
         st["windows"] += int(keep.sum())
         st["windows_seizure"] += int(y.sum())
-        xs.append(w[keep].astype(np.float16)); ys.append(y); ss.append(start[keep])
+        wk = w[keep]
+        st["samples"] += int(wk.size)
+        st["samples_clipped"] += clip(wk, clip_uv)
+        xs.append(wk.astype(np.float16)); ys.append(y); ss.append(start[keep])
     if not xs:
         return None, None, None, st
     return np.concatenate(xs), np.concatenate(ys), np.concatenate(ss).astype(np.float32), st
