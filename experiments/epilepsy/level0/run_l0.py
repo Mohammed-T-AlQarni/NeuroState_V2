@@ -1,0 +1,156 @@
+"""Level 0 job runner (PC4; ops prompt PC4/01, step 4).
+
+    python -m experiments.epilepsy.level0.run_l0 --job l0_<model>_<run>_r<r>_f<f> [--data DIR] [--results DIR]
+
+model: spectral_lr | spectral_gbm | microstates_lr;  run: A | B | C;  r: 0-2;  f: 0-4.
+
+Assembles the patients like PC3's jobs.py (the local stand-in in tests/_jobs_local.py until it exists), checks the
+split lock, fits on the fold's training patients, predicts the validation, T1, T2 and T3 patients, and writes
+the standard results folder (shared/INTERFACES.md):
+
+    NS_RESULTS/<job_id>/results.json        settings, seeds, commit, versions, timings   (may be summarised in git)
+                        fold_metrics.csv    T1 metrics of this fold                        (aggregate)
+                        oof_predictions.csv pid, test, label, prob, prob_1m ... prob_10m   (NEVER in git)
+                        val_predictions.csv the same for the validation patients           (NEVER in git; thresholds)
+                        log.txt
+
+Nothing is printed per patient, and no metric is printed (rule 14a: scores are read only through the merge).
+A finished job is never overwritten (rule 15): the folder must not exist yet.
+"""
+import argparse
+import json
+import os
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from experiments.epilepsy.level0 import common as C
+from experiments.epilepsy.level0 import microstate_lr as MS
+from experiments.epilepsy.level0 import spectral as SP
+
+L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr")
+PRED_COLS = list(C.PREFIXES)
+
+
+def fold_seed(repeat, fold):
+    return 100 * repeat + fold                       # rule 13
+
+
+def _sets_features(model, sets, data, seed, cache_dir, log):
+    """{set name: {prefix: array [n, d]}} plus extra info for results.json."""
+    info = {}
+    if model.startswith("spectral"):
+        allp = sorted({p for s in sets.values() for p in s.pids})
+        grp = {p: s.group(p) for s in sets.values() for p in s.pids}
+        t = time.time()
+        tab = SP.spectral_table(data, allp, [grp[p] for p in allp], cache_dir=cache_dir, log=log)
+        info["feature_seconds"] = round(time.time() - t, 2)
+        info["n_features"] = SP.N_FEATURES
+        feats = {k: {p: tab[p].loc[s.pids].to_numpy() for p in PRED_COLS} for k, s in sets.items()}
+        return feats, info
+    t = time.time()
+    maps, gev, used = MS.fit_fold_maps(sets["fit"], seed)
+    info.update(map_fit_seconds=round(time.time() - t, 2), gev=round(float(gev), 4),
+                map_fit_patients=len(used), map_fit_set="fit (training patients of the fold only)")
+    assert set(used) == set(sets["fit"].pids)
+    t = time.time()
+    feats = {}
+    for k, s in sets.items():
+        rows = [MS.patient_features(s.windows(p, band="x_ms"), s.start_s(p), maps) for p in s.pids]
+        feats[k] = {p: np.stack([r[p] for r in rows]) if rows else np.zeros((0, len(MS.FEATURE_NAMES)))
+                    for p in PRED_COLS}
+    info["feature_seconds"] = round(time.time() - t, 2)
+    info["n_features"] = len(MS.FEATURE_NAMES)
+    info["maps"] = np.round(maps, 6).tolist()        # 4 x 19 map values: no patient information
+    return feats, info
+
+
+def make_model(model, seed):
+    return MS.make_model(model, seed) if model == "microstates_lr" else SP.make_model(model, seed)
+
+
+def _pred_frame(test_name, s, feats, fitted):
+    df = pd.DataFrame({"pid": s.pids, "test": test_name, "label": [s.label_str(p) for p in s.pids]})
+    for p in PRED_COLS:
+        df[p] = fitted.predict_proba(feats[p])[:, 1] if len(s) else []
+    return df
+
+
+def run_job(job_id, data, results_root, cache_dir=None, quiet=False):
+    t0 = time.time()
+    jobs, scoring, api_src = C.job_api()
+    job = jobs.parse_job_id(job_id)
+    if job["round"] != "l0" or job["model"] not in L0_MODELS:
+        raise SystemExit(f"{job_id}: not a Level 0 job (models: {', '.join(L0_MODELS)})")
+    data, results_root = Path(data), Path(results_root)
+    out = results_root / job_id
+    if out.exists():
+        raise SystemExit(f"{out} exists: a job is never rerun under the same ID (rule 15); use a _rerun<k> ID")
+    lines = []
+
+    def log(msg):
+        line = f"{time.strftime('%H:%M:%S')} {msg}"
+        lines.append(line)
+        if not quiet:
+            print(line, flush=True)
+
+    lock = C.check_split_lock(data)
+    log(f"{job_id}: split lock: {lock['lock']}")
+    sets = jobs.assemble(job, data)
+    counts = {k: {"n": len(s), "n_pos": int(s.labels.sum())} for k, s in sets.items()}
+    log("patients: " + ", ".join(f"{k} {v['n']}" for k, v in counts.items()))
+    seed = fold_seed(job["repeat"], job["fold"])
+
+    feats, finfo = _sets_features(job["model"], sets, data, seed, cache_dir, log)
+    t = time.time()
+    fitted = make_model(job["model"], seed).fit(feats["fit"]["prob"], sets["fit"].labels)
+    fit_s = round(time.time() - t, 2)
+    oof = pd.concat([_pred_frame(name, sets[k], feats[k], fitted)
+                     for k, name in (("t1", "T1"), ("t2", "T2"), ("t3", "T3"))], ignore_index=True)
+    val = _pred_frame("VAL", sets["val"], feats["val"], fitted)
+
+    m = scoring.patient_metrics(sets["t1"].labels, oof.loc[oof.test == "T1", "prob"].to_numpy())
+    fm = pd.DataFrame([{"job_id": job_id, "model": job["model"], "run": job["run"], "repeat": job["repeat"],
+                        "fold": job["fold"], "test": "T1", **m}])
+
+    out.mkdir(parents=True)
+    oof.to_csv(out / "oof_predictions.csv", index=False)
+    val.to_csv(out / "val_predictions.csv", index=False)
+    fm.to_csv(out / "fold_metrics.csv", index=False)
+    params = (MS.LR_PARAMS if job["model"] == "microstates_lr" else
+              SP.LR_PARAMS if job["model"] == "spectral_lr" else SP.GBM_PARAMS)
+    res = {"job_id": job_id, **{k: job[k] for k in ("round", "model", "run", "repeat", "fold")},
+           "fold_seed": seed, "model_params": params,
+           "features": ({"bands_hz": SP.BANDS, "coherence_pairs": SP.COH_PAIRS, "nperseg": SP.NPERSEG,
+                         "hop": SP.HOP} if job["model"].startswith("spectral") else
+                        {"K": MS.K, "max_peaks": MS.MAX_PEAKS, "n_init": MS.N_INIT, "band": "x_ms 2-20 Hz"}),
+           "feature_info": finfo, "prefix_windows": C.PREFIXES, "counts": counts, "fit_seconds": fit_s,
+           "code_commit": C.code_commit(), "package": {"fingerprint": C.package_fingerprint(data),
+                                                       "fake": C.is_fake(data), **lock},
+           "job_api": api_src, "versions": C.env_versions(),
+           "finished": datetime.now().isoformat(timespec="seconds")}
+    res["minutes"] = round((time.time() - t0) / 60, 3)
+    log(f"done in {res['minutes'] * 60:.1f} s")
+    (out / "results.json").write_text(json.dumps(res, indent=2))
+    (out / "log.txt").write_text("\n".join(lines) + "\n")
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--job", required=True, nargs="+", help="one or more Level 0 job IDs")
+    ap.add_argument("--data", default=os.environ.get("NS_DATA"))
+    ap.add_argument("--results", default=os.environ.get("NS_RESULTS"))
+    ap.add_argument("--cache", help="feature cache folder (default <results>/features)")
+    a = ap.parse_args()
+    if not a.data or not a.results:
+        raise SystemExit("set NS_DATA and NS_RESULTS or pass --data / --results")
+    for j in a.job:
+        print(f"written: {run_job(j, a.data, a.results, a.cache or Path(a.results) / 'features')}")
+
+
+if __name__ == "__main__":
+    main()
