@@ -1,0 +1,17 @@
+# NeuroState epilepsy study: extra packages for the deep models (PC2, ops prompt PC2/01, 30 Nov 2026).
+# Installed on every PC ON TOP of requirements_reference.txt (which stays unchanged), WITHOUT dependencies:
+#     <venv>\Scripts\python -m pip install --no-deps -r experiments/epilepsy/requirements_models.txt
+# Why --no-deps: braindecode 2.1.0 also declares dataset / training extras the study doesn't use (mne-bids,
+# skorch, wfdb, pydantic and, through them, a long chain of cloud-download packages); pip's resolver backtracks
+# for a long time on them, and the PyPI torchaudio it picks would try to move torch. The six packages below are
+# exactly what `from braindecode.models import Deep4Net, ShallowFBCSPNet` needs; torch 2.14.1+cu130 and
+# numpy 2.5.5 stay as in the reference (checked with pip freeze before / after).
+# torchaudio is only imported by braindecode, never called by Deep4 / Shallow; no torchaudio exists for
+# torch 2.14 (the PyTorch cu130 index stops at 2.11.0), so the PyPI 2.11.1 CPU wheel is used. `pip check`
+# lists braindecode's unused extras as missing: expected.
+braindecode==2.1.0
+docstring_inheritance==3.0.0
+einops==0.8.2
+h5py==3.16.0
+torchaudio==2.11.1
+torchinfo==1.8.0
