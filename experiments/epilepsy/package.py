@@ -19,8 +19,9 @@ checkpoint 04; they are checked by hash and left untouched:
 Every windows19 / windows10 file also holds clip_frac (share of each window's samples clipped), and
 side_variables.csv gives per patient: raw recorded minutes, number of recordings, photic / flat shares removed.
 
-Verify a copied package (every PC, after the SSD arrives):
+Verify a copied package (every PC, after unpacking the Drive archives):
     python -m experiments.epilepsy.package --verify <folder>
+    python -m experiments.epilepsy.package --verify <folder> --core     # only package_core_<date>.7z unpacked (PC4)
 """
 from __future__ import annotations
 
@@ -67,19 +68,40 @@ def write_manifest(folder):
     return len(files)
 
 
-def verify(folder) -> list[str]:
-    """Problems found (empty list = the copy matches its manifest exactly). No patient codes in the messages
-    beyond relative file names, which the caller should not print into shared files."""
-    folder = Path(folder)
-    man = folder / "MANIFEST.sha256"
+CORE_SKIP = "seizure/"   # PC1/07 (decided 30 Nov): the core archive set has everything except the stage 1 windows
+
+
+def read_manifest(folder) -> dict[str, str]:
+    """{relative path: sha256} from folder/MANIFEST.sha256 ({} if it is missing)."""
+    man = Path(folder) / "MANIFEST.sha256"
     if not man.is_file():
-        return ["MANIFEST.sha256 missing"]
+        return {}
     listed = {}
     for line in man.read_text().splitlines():
         if line.strip():
             digest, rel = line.split("  ", 1)
             listed[rel] = digest
+    return listed
+
+
+def core_skipped(folder) -> int:
+    """How many manifest entries `verify(folder, core=True)` leaves out (the seizure/ files)."""
+    return sum(rel.startswith(CORE_SKIP) for rel in read_manifest(folder))
+
+
+def verify(folder, core=False) -> list[str]:
+    """Problems found (empty list = the copy matches its manifest exactly). No patient codes in the messages
+    beyond relative file names, which the caller should not print into shared files.
+    core=True: check only the core set (every entry except seizure/; seizure/ files on disk are ignored too),
+    for a PC that downloaded only package_core_<date>.7z. The manifest itself is not changed."""
+    folder = Path(folder)
+    if not (folder / "MANIFEST.sha256").is_file():
+        return ["MANIFEST.sha256 missing"]
+    listed = read_manifest(folder)
     on_disk = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file() and p.name != "MANIFEST.sha256"}
+    if core:
+        listed = {r: d for r, d in listed.items() if not r.startswith(CORE_SKIP)}
+        on_disk = {r for r in on_disk if not r.startswith(CORE_SKIP)}
     probs = [f"missing: {r}" for r in sorted(set(listed) - on_disk)]
     probs += [f"not in manifest: {r}" for r in sorted(on_disk - set(listed))]
     for rel in sorted(set(listed) & on_disk):
@@ -417,6 +439,8 @@ def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--verify", metavar="FOLDER", help="check a copied package against its MANIFEST.sha256")
+    ap.add_argument("--core", action="store_true",
+                    help="with --verify: check only the core set (every manifest entry except seizure/)")
     ap.add_argument("--root", default=r"G:\NeuroState")
     ap.add_argument("--out", help="new, empty package folder (NS_DATA)")
     ap.add_argument("--work", help="local working folder (cohort, recordings, conflicts)")
@@ -445,15 +469,22 @@ def main():
                     help="--out already holds the locked labels.csv, meta.csv and splits/ (checked against checkpoint "
                          "04); write only the windows, side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256")
     a = ap.parse_args()
+    if a.core and not a.verify:
+        ap.error("--core only goes with --verify")
     if a.verify:
-        probs = verify(a.verify)
+        probs = verify(a.verify, core=a.core)
         if probs:
-            print(f"VERIFY FAILED: {len(probs)} problem(s)")
+            print(f"VERIFY FAILED: {len(probs)} problem(s){' (core set)' if a.core else ''}")
             for p in probs[:50]:
                 print("  " + p)
             sys.exit(1)
-        n = sum(1 for _ in open(Path(a.verify) / "MANIFEST.sha256"))
-        print(f"verify OK: {n} files match MANIFEST.sha256")
+        n = len(read_manifest(a.verify))
+        if a.core:
+            skipped = core_skipped(a.verify)
+            print(f"verify OK (core): {n - skipped} files match MANIFEST.sha256; "
+                  f"{skipped} {CORE_SKIP} entries skipped")
+        else:
+            print(f"verify OK: {n} files match MANIFEST.sha256")
         return
     if not (a.out and a.work and a.minutes):
         ap.error("a build needs --out, --work and --minutes (the cap M from shared/DECISIONS.md)")

@@ -40,6 +40,44 @@ def test_verify_missing_and_extra(fake_pkg):
 
 def test_verify_no_manifest(tmp_path):
     assert PK.verify(tmp_path) == ["MANIFEST.sha256 missing"]
+    assert PK.verify(tmp_path, core=True) == ["MANIFEST.sha256 missing"]
+
+
+def test_verify_core_without_seizure(fake_pkg):
+    """PC1/07: a PC that unpacked only the core archive (no seizure/) passes with core=True, fails without it."""
+    import shutil
+    n_seiz = len(list((fake_pkg / "seizure").glob("*.npz")))
+    assert n_seiz > 0 and PK.core_skipped(fake_pkg) == n_seiz
+    assert PK.verify(fake_pkg, core=True) == []                 # full package: core check passes too
+    shutil.rmtree(fake_pkg / "seizure")
+    full = PK.verify(fake_pkg)
+    assert len(full) == n_seiz and all(p.startswith("missing: seizure/") for p in full)
+    assert PK.verify(fake_pkg, core=True) == []
+    # the core check still catches problems in the core files
+    p = next((fake_pkg / "windows10" / "nigeria").glob("*.npz"))
+    b = bytearray(p.read_bytes())
+    b[len(b) // 2] ^= 0xFF
+    p.write_bytes(bytes(b))
+    (fake_pkg / "side_variables.csv").unlink()
+    probs = PK.verify(fake_pkg, core=True)
+    assert any(q.startswith("checksum differs: windows10/nigeria/") for q in probs)
+    assert "missing: side_variables.csv" in probs and len(probs) == 2
+
+
+def test_verify_core_cli(fake_pkg, monkeypatch, capsys):
+    import shutil
+    shutil.rmtree(fake_pkg / "seizure")
+    monkeypatch.setattr("sys.argv", ["package", "--verify", str(fake_pkg), "--core"])
+    PK.main()
+    out = capsys.readouterr().out
+    assert out.startswith("verify OK (core):") and "seizure/ entries skipped" in out
+    monkeypatch.setattr("sys.argv", ["package", "--verify", str(fake_pkg)])
+    with pytest.raises(SystemExit):
+        PK.main()
+    assert "VERIFY FAILED" in capsys.readouterr().out
+    monkeypatch.setattr("sys.argv", ["package", "--core"])
+    with pytest.raises(SystemExit):
+        PK.main()
 
 
 def _small_cohort(root):
