@@ -12,6 +12,13 @@ All of them are written into PACKAGE_INFO.json:
     python -m experiments.epilepsy.package --out %NS_DATA% --work %NS_WORKSPACE%\\epilepsy\\work --minutes M ^
         [--groups tuep_epi,tuep_ctrl,seizure] [--workers 10] [--expect]
 
+Build next to the LOCKED tables (PC1/06, decided 28 Nov): --out holds only labels.csv, meta.csv and splits/ from
+checkpoint 04; they are checked by hash and left untouched:
+    python -m experiments.epilepsy.package --reuse-tables --out %NS_DATA% --work %NS_WORKSPACE%\\epilepsy\\work ^
+        --minutes 14 --workers 10
+Every windows19 / windows10 file also holds clip_frac (share of each window's samples clipped), and
+side_variables.csv gives per patient: raw recorded minutes, number of recordings, photic / flat shares removed.
+
 Verify a copied package (every PC, after the SSD arrives):
     python -m experiments.epilepsy.package --verify <folder>
 """
@@ -82,6 +89,37 @@ def verify(folder) -> list[str]:
 
 
 # ----------------------------------------------------------------------------------------------- workers
+SIDE_COLS = ["pid", "duration_min", "n_recordings", "photic_removed_frac", "flat_removed_frac"]   # 30 Nov
+
+
+def recording_seconds(path, kind="edf", loader=None):
+    """Recorded length of one file in seconds, from its header (EDF) or its rows (Emotiv CSV); NaN if unreadable.
+    The whole recording, before any cleaning or reading cap."""
+    try:
+        if kind == "edf":
+            if loader is not None:
+                raw = loader(path, None)
+            else:
+                import mne
+                raw = mne.io.read_raw_edf(path, preload=False, verbose="ERROR")
+            return raw.n_times / raw.info["sfreq"]
+        return len(pd.read_csv(path, compression="infer", usecols=[0])) / P.EMOTIV_SFREQ
+    except Exception:
+        return float("nan")
+
+
+def side_row(task, stats, loader=None):
+    """side_variables.csv row: raw recorded minutes (all diagnosis recordings, whole length), number of
+    recordings, and the shares of the windows looked at that the photic and flat rules removed."""
+    secs = [recording_seconds(r["path"], task["kind"], loader) for r in task["recordings"]]
+    secs = [s for s in secs if s == s]
+    seen = stats.get("windows_seen") or 0
+    return dict(pid=task["pid"], duration_min=round(sum(secs) / 60, 2) if secs else None,
+                n_recordings=len(task["recordings"]),
+                photic_removed_frac=round(stats.get("windows_photic", 0) / seen, 4) if seen else None,
+                flat_removed_frac=round(stats.get("windows_flat", 0) / seen, 4) if seen else None)
+
+
 def _diag_task(task, loader=None):
     """Preprocess one patient and write windows19 / windows10. Returns aggregate stats (no arrays)."""
     st = P.Settings(**task["settings"])
@@ -91,12 +129,12 @@ def _diag_task(task, loader=None):
         if res.x is not None:
             p = out / "windows19" / task["group"] / f"{task['pid']}.npz"
             p.parent.mkdir(parents=True, exist_ok=True)
-            np.savez(p, x=res.x, x_ms=res.x_ms, start_s=res.start_s)
+            np.savez(p, x=res.x, x_ms=res.x_ms, start_s=res.start_s, clip_frac=res.clip_frac)
         p = out / "windows10" / task["group"] / f"{task['pid']}.npz"
         p.parent.mkdir(parents=True, exist_ok=True)
-        np.savez(p, x=res.x10, x_ms=res.x10_ms, start_s=res.start_s)
+        np.savez(p, x=res.x10, x_ms=res.x10_ms, start_s=res.start_s, clip_frac=res.clip_frac10)
     return dict(pid=task["pid"], group=task["group"], n_windows=res.n_windows, sfreq_orig=res.sfreq_orig,
-                stats=res.stats)
+                stats=res.stats, side=side_row(task, res.stats, loader))
 
 
 def _seizure_task(task, loader=None):
@@ -192,6 +230,127 @@ def aggregate(results, target_windows=None):
     return out
 
 
+def write_side_variables(res_d, out):
+    df = pd.DataFrame([r["side"] for r in res_d], columns=SIDE_COLS).sort_values("pid")
+    df.to_csv(Path(out) / "side_variables.csv", index=False)
+    return df
+
+
+# PC1 checkpoint 04 (28 Nov): the locked tables the package reuses
+LOCKED = {"labels.csv": "e0e27eb5fc0682a57bab864d308e8c41f52bae808a72bd0743c7b78fba5692d2",
+          "meta.csv": "6f42157c4992b405f25445bbce7c1888886adfffb05b7b73b0d62425512c0aa6",
+          "splits/LOCK.sha256": "576f979556c24cf2554b748569f7970df2ae692bf5f3563e8e5efd1b91ae08d9"}
+TABLE_NAMES = {"labels.csv", "meta.csv", "splits"}
+
+
+def check_tables(folder, locked=None):
+    """Stop unless labels.csv, meta.csv, splits/LOCK.sha256 and every split file it lists are exactly the locked
+    ones, and the folder holds nothing else (a package is built once, next to the locked tables only)."""
+    folder, locked = Path(folder), LOCKED if locked is None else locked
+    extra = sorted(p.name for p in folder.iterdir() if p.name not in TABLE_NAMES) if folder.is_dir() else []
+    if extra:
+        raise SystemExit(f"{folder} holds more than the locked tables ({len(extra)} other item(s)): build into a "
+                         "folder with only labels.csv, meta.csv and splits/")
+    for rel, digest in locked.items():
+        p = folder / rel
+        if not p.is_file():
+            raise SystemExit(f"locked table missing: {rel}")
+        if sha256(p) != digest:
+            raise SystemExit(f"{rel} differs from the locked version (checkpoint 04)")
+    names = []
+    for line in (folder / "splits" / "LOCK.sha256").read_text().splitlines():
+        if line.strip():
+            digest, name = line.split("  ", 1)
+            if sha256(folder / "splits" / name) != digest:
+                raise SystemExit(f"split file changed since the lock: {name}")
+            names.append(name)
+    listed = set(names) | {"LOCK.sha256"}
+    others = sorted(p.name for p in (folder / "splits").iterdir() if p.name not in listed)
+    if others:
+        raise SystemExit(f"splits/ holds {len(others)} file(s) not in LOCK.sha256")
+    return names
+
+
+def read_splits(folder):
+    return {p.stem: pd.read_csv(p) for p in sorted((Path(folder) / "splits").glob("*.csv"))}
+
+
+def run_reuse(out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, intervals_csv=None,
+              seizure_ptp_uv=DEFAULT_SEIZURE_PTP_UV, locked=None, recs=None, loader=None):
+    """Build the windows next to the LOCKED tables (decided 28 Nov): labels.csv, meta.csv and splits/ are checked
+    against their checkpoint 04 hashes and left untouched; written are windows19/, windows10/, seizure/,
+    side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256. recs: recordings.csv from --work (or given)."""
+    out, work = Path(out), Path(work)
+    check_tables(out, locked)
+    t0 = time.time()
+    labels = pd.read_csv(out / "labels.csv")
+    meta = pd.read_csv(out / "meta.csv")
+    splits = read_splits(out)
+    if recs is None:
+        recs = pd.read_csv(work / "recordings.csv")
+    cohort = meta[["pid", "group"]]
+    intervals = SC.read_interval_table(intervals_csv) if intervals_csv else {}
+    diag, stage1 = build_tasks(cohort, recs, splits, out, settings, groups, intervals, seizure_ptp_uv)
+    grp = dict(zip(meta.pid, meta.group))
+    have = {t["pid"] for t in diag}
+    missing = [p for p in labels.pid if grp.get(p) in DIAG_GROUPS and grp.get(p) in groups and p not in have]
+    workers = workers or os.cpu_count() or 1
+    print(f"{len(diag)} diagnosis / external patients, {len(stage1)} stage 1 patients, {workers} workers"
+          f"{f'; {len(missing)} labelled patient(s) without a recording' if missing else ''}", flush=True)
+    t1 = time.time()
+    res_d = _run(_diag_task, diag, workers, loader, "windows")
+    t2 = time.time()
+    res_s = _run(_seizure_task, stage1, workers, loader, "seizure")
+    t3 = time.time()
+    side = write_side_variables(res_d, out)
+
+    stats = dict(windows=aggregate(res_d, settings.n_windows), seizure=aggregate(res_s))
+    for g, v in stats["windows"].items():           # minutes per patient with windows, per group
+        n = pd.Series([r["n_windows"] for r in res_d if r["group"] == g and r["n_windows"] > 0], dtype=float)
+        if len(n):
+            v["minutes_per_patient"] = dict(min=round(n.min() * P.WIN_S / 60, 2),
+                                            median=round(n.median() * P.WIN_S / 60, 2),
+                                            max=round(n.max() * P.WIN_S / 60, 2))
+    stage1_split = {}
+    for name in ("tusz_train", "tusz_dev", "tusz_eval"):
+        ids = set(splits[name].pid)
+        rs = [r for r in res_s if r["pid"] in ids]
+        stage1_split[name] = dict(patients=len(ids), patients_with_windows=sum(r["n_windows"] > 0 for r in rs),
+                                  windows=sum(r["stats"].get("windows", 0) for r in rs),
+                                  windows_seizure=sum(r["stats"].get("windows_seizure", 0) for r in rs))
+    pinfo = dict(fake=False, code_commit=_code_commit(), date=datetime.now().isoformat(timespec="seconds"),
+                 reuse_tables=True, locked_tables=dict(LOCKED if locked is None else locked),
+                 groups_built=list(groups), counts_per_group=meta.group.value_counts().to_dict(),
+                 preprocessing=settings.as_dict(),
+                 seizure_windows=dict(ptp_uv=seizure_ptp_uv, clip_uv=settings.clip_uv,
+                                      skip_start_s=settings.skip_start_s, minute_cap=None, min_overlap=0.5,
+                                      flat_uv=P.DEFAULT_FLAT_UV),
+                 seizure_margin_s=settings.seizure_margin_s, stage1_intervals_file=bool(intervals_csv),
+                 window_keys=dict(clip_frac="float16 [n_windows]: share of the window's 1-40 Hz samples beyond "
+                                            "+/- clip_uv before clipping (windows10: after its own re-reference)"),
+                 side_variables=dict(columns=SIDE_COLS, rows=int(len(side)),
+                                     duration_min="all diagnosis recordings of the patient, whole length, from the "
+                                                  "file headers, before any cleaning or reading cap",
+                                     shares="of the windows looked at (reading stops once the cap is reached)"),
+                 meta_note="meta.csv is the locked table: n_windows / minutes stay empty; a patient's window count "
+                           "is the length of start_s in its windows file",
+                 stats=stats, stage1_splits=stage1_split, workers=workers,
+                 labelled_without_recording=len(missing),
+                 seconds=dict(windows=round(t2 - t1, 1), seizure=round(t3 - t2, 1), total=round(t3 - t0, 1)))
+    with open(out / "PACKAGE_INFO.json", "w") as f:
+        json.dump(pinfo, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+    check_tables_unchanged(out, locked)
+    n = write_manifest(out)
+    print(f"package written: {out} ({n} files in MANIFEST.sha256, {time.time() - t0:.0f} s)")
+    return pinfo
+
+
+def check_tables_unchanged(folder, locked=None):
+    for rel, digest in (LOCKED if locked is None else locked).items():
+        if sha256(Path(folder) / rel) != digest:
+            raise SystemExit(f"{rel} changed during the build")
+
+
 def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, expect=False,
         intervals_csv=None, seizure_ptp_uv=DEFAULT_SEIZURE_PTP_UV, read_headers=True,
         cohort=None, recs=None, loader=None):
@@ -234,6 +393,7 @@ def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, 
     meta["minutes"] = meta.pid.map(lambda p: round(nwin[p] * P.WIN_S / 60, 2) if p in nwin else None)
     meta["sfreq_orig"] = [sf.get(p, v) for p, v in zip(meta.pid, meta.sfreq_orig)]
     meta.sort_values("pid").to_csv(out / "meta.csv", index=False)
+    write_side_variables(res_d, out)
 
     stats = dict(windows=aggregate(res_d, settings.n_windows), seizure=aggregate(res_s))
     pinfo = dict(fake=False, code_commit=_code_commit(), date=datetime.now().isoformat(timespec="seconds"),
@@ -281,6 +441,9 @@ def main():
     ap.add_argument("--intervals", help="CSV path,start_s,stop_s of extra seizure intervals (stage 1 detector)")
     ap.add_argument("--workers", type=int, default=None)
     ap.add_argument("--expect", action="store_true")
+    ap.add_argument("--reuse-tables", action="store_true",
+                    help="--out already holds the locked labels.csv, meta.csv and splits/ (checked against checkpoint "
+                         "04); write only the windows, side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256")
     a = ap.parse_args()
     if a.verify:
         probs = verify(a.verify)
@@ -303,7 +466,10 @@ def main():
     st = P.Settings(minutes=a.minutes, missing=a.missing, ptp_uv=a.ptp_uv, clip_uv=a.clip_uv,
                     skip_start_s=a.skip_start, max_load_min=a.max_load_min, flat_uv=a.flat_uv,
                     max_interp=a.max_interp, photic=not a.no_photic, photic_margin_s=a.photic_margin)
-    run(a.root, a.out, a.work, st, groups, a.workers, a.expect, a.intervals, a.seizure_ptp_uv)
+    if a.reuse_tables:
+        run_reuse(a.out, a.work, st, groups, a.workers, a.intervals, a.seizure_ptp_uv)
+    else:
+        run(a.root, a.out, a.work, st, groups, a.workers, a.expect, a.intervals, a.seizure_ptp_uv)
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ Usage (from the repo root):
 The folder must be empty or new. The script refuses to write into %NS_DATA% (the real package).
 
 Layout written:
-    MANIFEST.sha256, PACKAGE_INFO.json, labels.csv, meta.csv,
+    MANIFEST.sha256, PACKAGE_INFO.json, labels.csv, meta.csv, side_variables.csv,
     splits/t1_r{0,1,2}.csv, splits/t1_r{r}_f{f}_val.csv, splits/t2.csv, t3_heldout.csv, t3_tuep.csv,
     splits/tusz_train.csv, tusz_dev.csv, tusz_eval.csv, run_B_extra.csv, run_C_extra.csv,
     windows19/<group>/<pid>.npz, windows10/<group>/<pid>.npz, seizure/<pid>.npz
@@ -60,6 +60,7 @@ TUH_DIAG = ["tuep_epi", "tuep_ctrl", "tueg_y", "tusz_y", "tuab_train", "tuab_eva
 EXTERNAL = ["nigeria", "guinea_bissau"]
 LABELS_COLS = ["pid", "group", "label"]
 META_COLS = ["pid", "group", "source", "n_windows", "minutes", "age", "sex", "year", "montage", "sfreq_orig"]
+SIDE_COLS = ["pid", "duration_min", "n_recordings", "photic_removed_frac", "flat_removed_frac"]   # 30 Nov
 
 
 def _pink(rng, n_ch, n):
@@ -101,6 +102,29 @@ def ref10(w19):
     """10-channel copy of 19-channel windows, re-referenced to the average of the 10 (as preprocess.py)."""
     w = w19[:, IDX10].astype(np.float32)
     return (w - w.mean(axis=1, keepdims=True)).astype(np.float16)
+
+
+def clip_frac(w, clip_uv=800.0):
+    """float16 [n]: share of each window's samples beyond +/- clip_uv (as preprocess.clip_fraction)."""
+    return (np.abs(w.astype(np.float32)) > clip_uv).mean(axis=(1, 2)).astype(np.float16)
+
+
+def side_variables(meta, seed):
+    """One row per patient with windows (diagnosis and external groups; not the stage-1-only tusz_seiz):
+    raw recorded minutes, number of recordings, shares of windows removed by the photic and flat rules.
+    Own random stream, so the signals of the fake package do not change."""
+    rng = np.random.default_rng(seed + 2)
+    rows = []
+    for m in sorted(meta, key=lambda r: r["pid"]):
+        if m["group"] == "tusz_seiz":
+            continue
+        ext = m["group"] in EXTERNAL
+        rows.append({"pid": m["pid"],
+                     "duration_min": round(float(rng.uniform(5, 6) if ext else rng.uniform(15, 60)), 2),
+                     "n_recordings": 1 if ext else int(rng.integers(1, 4)),
+                     "photic_removed_frac": 0.0 if ext else round(float(rng.uniform(0, 0.2)), 4),
+                     "flat_removed_frac": round(float(rng.uniform(0, 0.05)), 4)})
+    return pd.DataFrame(rows, columns=SIDE_COLS)
 
 
 def _save_npz(path, **arrays):
@@ -205,16 +229,22 @@ def write_package(out, seed=0):
             _save_npz(out / "seizure" / f"{row.pid}.npz", x=_windows(x), y=mask.astype(np.int8), start_s=start)
         elif row.group in EXTERNAL:
             x, x_ms = _bands(_signal(rng, 10, n_win))
-            _save_npz(out / "windows10" / row.group / f"{row.pid}.npz", x=_windows(x), x_ms=_windows(x_ms), start_s=start)
+            w = _windows(x)
+            _save_npz(out / "windows10" / row.group / f"{row.pid}.npz", x=w, x_ms=_windows(x_ms), start_s=start,
+                      clip_frac=clip_frac(w))
         else:
             x, x_ms = _bands(_signal(rng, 19, n_win))
             w, w_ms = _windows(x), _windows(x_ms)
-            _save_npz(out / "windows19" / row.group / f"{row.pid}.npz", x=w, x_ms=w_ms, start_s=start)
-            _save_npz(out / "windows10" / row.group / f"{row.pid}.npz", x=ref10(w), x_ms=ref10(w_ms), start_s=start)
+            w10 = ref10(w)
+            _save_npz(out / "windows19" / row.group / f"{row.pid}.npz", x=w, x_ms=w_ms, start_s=start,
+                      clip_frac=clip_frac(w))
+            _save_npz(out / "windows10" / row.group / f"{row.pid}.npz", x=w10, x_ms=ref10(w_ms), start_s=start,
+                      clip_frac=clip_frac(w10))
 
     labels = pat[pat.group != "tusz_seiz"][LABELS_COLS].sort_values("pid")
     labels.to_csv(out / "labels.csv", index=False)
     pd.DataFrame(meta)[META_COLS].sort_values("pid").to_csv(out / "meta.csv", index=False)
+    side_variables(meta, seed).to_csv(out / "side_variables.csv", index=False)
     (out / "splits").mkdir(exist_ok=True)
     for name, df in make_splits(pat, seed).items():
         df.to_csv(out / "splits" / f"{name}.csv", index=False)
@@ -228,8 +258,8 @@ def write_package(out, seed=0):
                               "band_x_hz": list(BAND_X), "band_x_ms_hz": list(BAND_MS),
                               "dtype": "float16", "units": "uV", "channels10_reference": "average of the 10 channels",
                               # the real package's cleaning settings (team decisions 28-29 Nov), for the same
-                              # keys; minutes is a placeholder until the cap M is recorded after PC1/05
-                              "minutes": 5.0, "missing": "interpolate", "max_interp": 2, "ptp_uv": None,
+                              # keys; minutes = the cap M recorded on 30 Nov (the fake windows are shorter)
+                              "minutes": 14.0, "missing": "interpolate", "max_interp": 2, "ptp_uv": None,
                               "clip_uv": 800.0, "skip_start_s": 60.0, "max_load_min": 62.0,
                               "flat_uv": 0.5, "photic_removal": True, "photic_margin_s": 10.0,
                               "seizure_margin_s": 60.0}}

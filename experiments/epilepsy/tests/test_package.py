@@ -98,7 +98,8 @@ def test_end_to_end_build(tmp_path):
             assert not (out / "windows19" / row.group / f"{row.pid}.npz").exists()
             continue
         z = np.load(out / "windows19" / row.group / f"{row.pid}.npz")
-        assert set(z.files) == {"x", "x_ms", "start_s"} and z["x"].shape == (15, 19, 512)
+        assert set(z.files) == {"x", "x_ms", "start_s", "clip_frac"} and z["x"].shape == (15, 19, 512)
+        assert z["clip_frac"].shape == (15,) and z10["clip_frac"].dtype == np.float16
         assert z["start_s"].min() >= 60.0 and np.abs(z["x"].astype(np.float32)).max() <= 800.0
     # TUSZ Y patient: windows around the seizure (40-170 s) removed before the cap
     p = cohort.pid[cohort.group == "tusz_y"].iloc[0]
@@ -121,6 +122,84 @@ def test_end_to_end_build(tmp_path):
     assert (out / "splits" / "t1_r2_f4_val.csv").exists()
     assert (tmp_path / "work" / "recordings.csv").exists()     # local working file, not in the package
     assert not (out / "recordings.csv").exists()
+    side = pd.read_csv(out / "side_variables.csv")
+    assert list(side.columns) == PK.SIDE_COLS and set(side.pid) == set(diag.pid)
+    assert np.allclose(side.duration_min[side.pid.isin(cohort.pid[cohort.group == "tuep_epi"])], 2.5)   # 150 s
+
+
+def _lock(folder):
+    """Hashes as checkpoint 04 records them, for a test package's tables (LOCK.sha256 written here)."""
+    sp = folder / "splits"
+    names = sorted(p.name for p in sp.glob("*.csv"))
+    (sp / "LOCK.sha256").write_text("".join(f"{PK.sha256(sp / n)}  {n}\n" for n in names))
+    return {rel: PK.sha256(folder / rel) for rel in ("labels.csv", "meta.csv", "splits/LOCK.sha256")}
+
+
+def test_reuse_tables(tmp_path):
+    cohort, recs = _small_cohort(tmp_path / "raw")
+    full = tmp_path / "full"
+    st = P.Settings(minutes=1, missing="drop")
+    PK.run(tmp_path, full, tmp_path / "work", st, workers=1, cohort=cohort, recs=recs, read_headers=True)
+    # a folder with only the tables, as NS_DATA after checkpoint 04 (meta.csv without window counts)
+    out = tmp_path / "data"
+    (out / "splits").mkdir(parents=True)
+    pd.read_csv(full / "labels.csv").to_csv(out / "labels.csv", index=False)
+    m = pd.read_csv(full / "meta.csv")
+    m["n_windows"], m["minutes"] = None, None
+    m.to_csv(out / "meta.csv", index=False)
+    for p in (full / "splits").glob("*.csv"):
+        (out / "splits" / p.name).write_bytes(p.read_bytes())
+    locked = _lock(out)
+    before = {rel: (out / rel).read_bytes() for rel in ("labels.csv", "meta.csv")}
+    info = PK.run_reuse(out, tmp_path / "work", st, workers=1, locked=locked, recs=recs)
+    assert PK.verify(out) == []
+    assert all((out / rel).read_bytes() == b for rel, b in before.items())       # tables untouched
+    assert info["reuse_tables"] and info["labelled_without_recording"] == 0
+    # same windows as the full build
+    for p in (full / "windows19").rglob("*.npz"):
+        a, b = np.load(p), np.load(out / p.relative_to(full))
+        for k in ("x", "x_ms", "start_s", "clip_frac"):
+            assert np.array_equal(a[k], b[k]), (p.name, k)
+    assert sorted(p.name for p in (out / "seizure").glob("*.npz")) == sorted(p.name for p in (full / "seizure").glob("*.npz"))
+    side = pd.read_csv(out / "side_variables.csv")
+    assert list(side.columns) == PK.SIDE_COLS and len(side) == len(cohort[cohort.group != "tusz_seiz"])
+    tr = info["stage1_splits"]["tusz_train"]
+    assert tr["patients"] == 1 and tr["windows_seizure"] > 0
+    assert info["stats"]["windows"]["tuep_epi"]["minutes_per_patient"] == dict(min=1.0, median=1.0, max=1.0)
+    names = {l.split("  ", 1)[1] for l in (out / "MANIFEST.sha256").read_text().splitlines()}
+    assert {"labels.csv", "meta.csv", "splits/LOCK.sha256", "side_variables.csv", "PACKAGE_INFO.json"} <= names
+    # a second build into the same folder is refused (it now holds more than the tables)
+    with pytest.raises(SystemExit):
+        PK.run_reuse(out, tmp_path / "work", st, workers=1, locked=locked, recs=recs)
+
+
+def test_reuse_tables_refuses_changed_tables(tmp_path):
+    out = tmp_path / "data"
+    (out / "splits").mkdir(parents=True)
+    (out / "labels.csv").write_text("pid,group,label\n")
+    (out / "meta.csv").write_text("pid,group\n")
+    (out / "splits" / "t2.csv").write_text("pid\nzqaaaaaa\n")
+    locked = _lock(out)
+    assert PK.check_tables(out, locked) == ["t2.csv"]
+    (out / "splits" / "t2.csv").chmod(0o666)
+    (out / "splits" / "t2.csv").write_text("pid\nzqbbbbbb\n")                   # a changed split file
+    with pytest.raises(SystemExit):
+        PK.check_tables(out, locked)
+    (out / "splits" / "t2.csv").write_text("pid\nzqaaaaaa\n")
+    PK.check_tables(out, locked)
+    (out / "labels.csv").write_text("pid,group,label\nx,y,z\n")                  # a changed label table
+    with pytest.raises(SystemExit):
+        PK.check_tables(out, locked)
+    (out / "labels.csv").write_text("pid,group,label\n")
+    (out / "splits" / "extra.csv").write_text("pid\n")                            # an unlocked split file
+    with pytest.raises(SystemExit):
+        PK.check_tables(out, locked)
+    (out / "splits" / "extra.csv").unlink()
+    (out / "windows19").mkdir()                                                   # not an empty package folder
+    with pytest.raises(SystemExit):
+        PK.check_tables(out, locked)
+    with pytest.raises(SystemExit):
+        PK.check_tables(out, {**locked, "meta.csv": "0" * 64})
 
 
 def test_build_refuses_non_empty(tmp_path):

@@ -91,9 +91,25 @@ def test_clip_800_keeps_the_window(tmp_path, settings):
         assert np.abs(arr.astype(np.float32)).max() <= 800.0
     assert res.stats["samples_clipped"] > 0 and res.stats["windows_bad_amplitude"] == 0
     assert 0 < res.stats["samples_clipped"] < res.stats["samples_clean"]
+    # clip_frac (30 Nov): one float16 value per window, > 0 only where the burst was clipped
+    for cf in (res.clip_frac, res.clip_frac10):
+        assert cf.dtype == np.float16 and cf.shape == (res.n_windows,)
+    # the burst is on FP1, which is not one of the 10 shared channels: nothing to clip in the 10-channel copy
+    assert res.clip_frac[i] > 0 and (res.clip_frac10 == 0).all()
+    assert res.clip_frac.astype(np.float32).sum() * 19 * 512 == pytest.approx(res.stats["samples_clipped"], rel=0.01)
+    others = np.delete(res.clip_frac, i)
+    assert (others == 0).all()
     # clip off: the burst passes through above 800 uV
     r2 = P.process_patient([{"path": str(edf)}], P.Settings(minutes=2, skip_start_s=0, clip_uv=None))
     assert np.abs(r2.x.astype(np.float32)).max() > 800.0 and r2.stats["samples_clipped"] == 0
+    assert (r2.clip_frac == 0).all()
+
+
+def test_clip_fraction_helper():
+    w = np.zeros((2, 2, 4))
+    w[1, 0, :2] = 900.0
+    assert P.clip_fraction(w, 800.0).tolist() == [0.0, 0.25]
+    assert P.clip_fraction(w, None).tolist() == [0.0, 0.0]
 
 
 def test_clip_helper():

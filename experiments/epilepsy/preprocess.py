@@ -287,6 +287,13 @@ def clip(w, clip_uv):
     return n
 
 
+def clip_fraction(w, clip_uv):
+    """[n, C, T] -> float16 [n]: share of each window's samples outside +/- clip_uv (zeros when clipping is off)."""
+    if clip_uv is None or w is None or len(w) == 0:
+        return np.zeros(0 if w is None else len(w), np.float16)
+    return (np.abs(w) > clip_uv).mean(axis=(1, 2)).astype(np.float16)
+
+
 def rereference10(w19):
     """[n, 19, T] -> [n, 10, T], re-referenced to the average of the 10 shared channels."""
     w = w19[:, IDX10]
@@ -300,6 +307,8 @@ class PatientResult:
     x10: np.ndarray | None = None        # [n, 10, 512] float16
     x10_ms: np.ndarray | None = None
     start_s: np.ndarray | None = None    # [n] float32
+    clip_frac: np.ndarray | None = None  # [n] float16: share of the window's 1-40 Hz samples clipped (19-ch, or 10-ch external)
+    clip_frac10: np.ndarray | None = None  # [n] float16: same for the 10-channel copy (after its own re-reference)
     sfreq_orig: float | None = None
     stats: dict = field(default_factory=dict)
 
@@ -383,16 +392,19 @@ def process_patient(recordings, settings: Settings, kind="edf", loader=None, kee
     w = np.concatenate([p[0] for p in parts])
     w_ms = np.concatenate([p[1] for p in parts])
     res.start_s = np.concatenate([p[2] for p in parts]).astype(np.float32)
+    res.clip_frac = clip_fraction(w, settings.clip_uv)
     clip(w, settings.clip_uv)
     clip(w_ms, settings.clip_uv)
     if kind == "edf":
         res.x, res.x_ms = w.astype(np.float16), w_ms.astype(np.float16)
         w10, w10_ms = rereference10(w), rereference10(w_ms)
+        res.clip_frac10 = clip_fraction(w10, settings.clip_uv)
         clip(w10, settings.clip_uv)                    # every stored sample stays within +/- clip_uv
         clip(w10_ms, settings.clip_uv)
         res.x10, res.x10_ms = w10.astype(np.float16), w10_ms.astype(np.float16)
     else:
         res.x10, res.x10_ms = w.astype(np.float16), w_ms.astype(np.float16)
+        res.clip_frac10 = res.clip_frac
     return res
 
 

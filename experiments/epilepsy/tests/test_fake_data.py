@@ -32,7 +32,7 @@ def _split(pkg, name):
 
 
 def test_top_level_files(pkg):
-    for name in ["MANIFEST.sha256", "PACKAGE_INFO.json", "labels.csv", "meta.csv"]:
+    for name in ["MANIFEST.sha256", "PACKAGE_INFO.json", "labels.csv", "meta.csv", "side_variables.csv"]:
         assert (pkg / name).is_file(), name
     for name in SPLIT_FILES:
         assert (pkg / "splits" / f"{name}.csv").is_file(), name
@@ -119,21 +119,35 @@ def test_window_files(pkg):
             assert z["start_s"].dtype == np.float32 and z["start_s"].shape == (row.n_windows,)
             continue
         z10 = np.load(pkg / "windows10" / row.group / f"{row.pid}.npz")
-        assert set(z10.files) == {"x", "x_ms", "start_s"}
+        assert set(z10.files) == {"x", "x_ms", "start_s", "clip_frac"}
         for k in ("x", "x_ms"):
             assert z10[k].dtype == np.float16 and z10[k].shape == (row.n_windows, 10, 512), (row.pid, k)
             assert np.isfinite(z10[k].astype(np.float32)).all()
         assert z10["start_s"].dtype == np.float32 and z10["start_s"].shape == (row.n_windows,)
+        assert z10["clip_frac"].dtype == np.float16 and z10["clip_frac"].shape == (row.n_windows,)
+        assert ((z10["clip_frac"] >= 0) & (z10["clip_frac"] <= 1)).all()
         p19 = pkg / "windows19" / row.group / f"{row.pid}.npz"
         if row.group in fd.EXTERNAL:
             assert not p19.exists()
             continue
         z19 = np.load(p19)
-        assert set(z19.files) == {"x", "x_ms", "start_s"}
+        assert set(z19.files) == {"x", "x_ms", "start_s", "clip_frac"}
+        assert z19["clip_frac"].dtype == np.float16 and z19["clip_frac"].shape == (row.n_windows,)
         for k in ("x", "x_ms"):
             assert z19[k].dtype == np.float16 and z19[k].shape == (row.n_windows, 19, 512), (row.pid, k)
             assert np.array_equal(fd.ref10(z19[k]), z10[k])  # 10-channel copy: same windows, own average ref
         assert np.array_equal(z19["start_s"], z10["start_s"])
+
+
+def test_side_variables(pkg):
+    side = pd.read_csv(pkg / "side_variables.csv")
+    meta = pd.read_csv(pkg / "meta.csv")
+    assert list(side.columns) == fd.SIDE_COLS == ["pid", "duration_min", "n_recordings", "photic_removed_frac",
+                                                  "flat_removed_frac"]
+    assert side.pid.is_unique and set(side.pid) == set(meta.pid[meta.group != "tusz_seiz"])
+    assert (side.duration_min > 0).all() and (side.n_recordings >= 1).all()
+    for k in ("photic_removed_frac", "flat_removed_frac"):
+        assert side[k].between(0, 1).all()
 
 
 def test_manifest(pkg):
