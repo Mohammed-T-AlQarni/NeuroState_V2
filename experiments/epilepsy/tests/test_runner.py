@@ -205,6 +205,25 @@ def test_windows_at_reads_contiguous_blocks(pkg):
     assert s.read_stats["windows_read"] - before["windows_read"] == 19
 
 
+@pytest.mark.parametrize("gap", [0, 3, 64])
+def test_file_read_mode_gives_the_same_windows(pkg, gap):
+    a = J.assemble("scr_eegnet_B_r0_f1_s0_scratch", pkg)
+    m = a.fit
+    f = a.fit.subset(a.fit.pids)
+    f.read_mode, f.coalesce_gap, m.coalesce_gap = "file", gap, gap
+    rng = np.random.default_rng(gap)
+    for pid in m.pids[:8]:
+        idx = rng.integers(0, m.n_windows(pid), 30)
+        for band in ("x", "x_ms"):
+            np.testing.assert_array_equal(f.windows_at(pid, idx, band), m.windows_at(pid, idx, band))
+            np.testing.assert_array_equal(f.windows(pid, band), m.windows(pid, band))
+    v = f.first_minutes(1)
+    assert v.read_mode == "file"
+    np.testing.assert_array_equal(v.windows(m.pids[0]), m.windows(m.pids[0])[:15])
+    with pytest.raises(ValueError):
+        J.PatientSet([], [], [], pkg, read_mode="disk")
+
+
 def test_first_minutes_view_and_file_order(pkg):
     s = J.assemble("scr_eegnet_C_r0_f0_s0_scratch", pkg).fit
     v = s.first_minutes(1)

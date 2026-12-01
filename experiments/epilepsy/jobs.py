@@ -23,8 +23,10 @@ PatientSet reads windows from NS_DATA by memory-mapping the members of each unco
 float32 per call), so several jobs on one PC share the operating system's file cache. Hard-disk friendly reading
 (PC3, 1 Dec): windows_at() sorts the requested windows and reads them as contiguous blocks (gaps of up to
 `coalesce_gap` windows are read through rather than seeking), never one random window at a time; iter_windows()
-and preload() walk the patients in file order. preload (off by default) keeps the float16 windows of one job's
-patients in RAM when they fit under a safety margin; otherwise the set stays memory-mapped.
+and preload() walk the patients in file order. Optional, off by default: read_mode="file" reads each block with one
+buffered read of the same bytes instead of page faults on the map (same shared file cache; faster on a cold hard
+disk), and preload keeps the float16 windows of one job's patients in RAM when they fit under a safety margin
+(otherwise the set stays memory-mapped).
 """
 from __future__ import annotations
 
@@ -53,6 +55,10 @@ LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "eegnet": 1, 
 # bands a model reads (for preloading only; the model itself asks for what it needs)
 MODEL_BANDS = {"hybrid": ("x", "x_ms"), "seqcnn": ("x_ms",)}
 NEEDS_MAPS = ("hybrid", "seqcnn")
+# windows read through rather than seeking past, per read mode (set from PC3/01 hard-disk measurements)
+# cold-cache fake job, 300 real-size patients on PC3's HDD: mmap gap 0 / 8 / 64 = 421 / 705 / 707 windows/s;
+# file mode warm epoch gap 0 / 8 / 64 = 1,295 / 2,250 / 4,024 windows/s
+DEFAULT_GAP = {"mmap": 8, "file": 64}
 WINDOW_S = 4.0
 POSITIVE = "epilepsy"
 
@@ -338,7 +344,12 @@ class PatientSet:
     Extras: n_windows, start_s, clip_frac, label, path, file_order, iter_windows, first_minutes, subset, preload."""
 
     def __init__(self, pids, labels, groups, root, folder="windows19", name="", max_windows=None,
-                 coalesce_gap=64, cache_size=512, preload=False, preload_bands=("x",), ram_budget=None):
+                 coalesce_gap=None, cache_size=512, preload=False, preload_bands=("x",), ram_budget=None,
+                 read_mode=None):
+        """read_mode "mmap" (default, shared/INTERFACES.md): blocks are sliced from the memory map.
+        "file": each contiguous block is read from the same bytes of the .npz with one buffered read (still the
+        operating system's shared file cache; on a cold hard disk much faster than page faults, PC3/01).
+        Defaults can be set per PC with NS_READ_MODE and NS_COALESCE_GAP."""
         self.pids = list(pids)
         self.labels = np.asarray(labels, dtype=np.int64)
         if len(self.labels) != len(self.pids):
@@ -347,6 +358,11 @@ class PatientSet:
         self._label = dict(zip(self.pids, self.labels.tolist()))
         self.root, self.folder, self.name = Path(root), folder, name
         self.max_windows = max_windows
+        self.read_mode = read_mode or os.environ.get("NS_READ_MODE", "mmap")
+        if self.read_mode not in ("mmap", "file"):
+            raise ValueError(f"read_mode must be 'mmap' or 'file', not {self.read_mode!r}")
+        if coalesce_gap is None:
+            coalesce_gap = int(os.environ.get("NS_COALESCE_GAP", DEFAULT_GAP[self.read_mode]))
         self.coalesce_gap = int(coalesce_gap)
         self._cache: OrderedDict = OrderedDict()
         self._cache_size = cache_size
@@ -399,6 +415,27 @@ class PatientSet:
             return ram[band]
         return self._arrays(pid)[band]
 
+    def _block(self, pid, band, lo, hi, force_file=False) -> np.ndarray:
+        """Windows lo:hi of one band as stored (float16): one contiguous read."""
+        ram = self._ram.get(pid)
+        if ram is not None and band in ram:
+            return ram[band][lo:hi]
+        a = self._band(pid, band)
+        if (self.read_mode == "file" or force_file) and isinstance(a, np.memmap) and hi > lo:
+            row = int(np.prod(a.shape[1:])) * a.dtype.itemsize
+            out = np.empty((hi - lo,) + a.shape[1:], dtype=a.dtype)
+            buf = memoryview(out).cast("B")
+            with open(a.filename, "rb", buffering=0) as fh:
+                fh.seek(a.offset + lo * row)
+                got = 0
+                while got < len(buf):
+                    k = fh.readinto(buf[got:])
+                    if not k:
+                        raise IOError(f"short read in a window file of set {self.name!r}")
+                    got += k
+            return out
+        return np.asarray(a[lo:hi])
+
     def n_windows(self, pid) -> int:
         n = len(self._arrays(pid)["start_s"])
         return n if self.max_windows is None else min(n, self.max_windows)
@@ -412,12 +449,12 @@ class PatientSet:
     def windows(self, pid, band="x") -> np.ndarray:
         """All windows of a patient (up to max_windows), one contiguous read, float32."""
         n = self.n_windows(pid)
-        a = self._band(pid, band)
+        w = self._block(pid, band, 0, n)
         self.read_stats["calls"] += 1
         self.read_stats["blocks"] += 1
         self.read_stats["windows"] += n
         self.read_stats["windows_read"] += n
-        return np.asarray(a[:n], dtype=np.float32)
+        return w.astype(np.float32)
 
     def windows_at(self, pid, idx, band="x") -> np.ndarray:
         """Only the given windows (any order, repeats allowed), float32, in the order given. Reads the sorted
@@ -432,7 +469,7 @@ class PatientSet:
         out = np.empty((len(idx),) + a.shape[1:], dtype=np.float32)
         blocks = _blocks(sidx, self.coalesce_gap)
         for lo, hi, pos in blocks:
-            chunk = np.asarray(a[lo:hi])                   # one contiguous read (float16)
+            chunk = self._block(pid, band, lo, hi)         # one contiguous read (float16)
             out[order[pos]] = chunk[sidx[pos] - lo]
             self.read_stats["windows_read"] += hi - lo
         self.read_stats["calls"] += 1
@@ -444,16 +481,16 @@ class PatientSet:
         """Yield (pid, float32 windows) for every patient in file order, reading each in contiguous chunks."""
         for pid in self.file_order(pids):
             n = self.n_windows(pid)
-            a = self._band(pid, band)
-            parts = [np.asarray(a[i:min(i + chunk, n)], dtype=np.float32) for i in range(0, n, chunk)]
-            yield pid, (np.concatenate(parts) if parts else np.empty((0,) + a.shape[1:], np.float32))
+            parts = [self._block(pid, band, i, min(i + chunk, n)).astype(np.float32) for i in range(0, n, chunk)]
+            yield pid, (np.concatenate(parts) if parts else
+                        np.empty((0,) + self._band(pid, band).shape[1:], np.float32))
 
     # -- views
     def subset(self, pids, name=None) -> "PatientSet":
         pids = list(pids)
         s = PatientSet(pids, [self._label[p] for p in pids], [self._group[p] for p in pids], self.root,
                        folder=self.folder, name=name or self.name, max_windows=self.max_windows,
-                       coalesce_gap=self.coalesce_gap, cache_size=self._cache_size)
+                       coalesce_gap=self.coalesce_gap, cache_size=self._cache_size, read_mode=self.read_mode)
         s._ram = {p: self._ram[p] for p in pids if p in self._ram}
         s.preloaded = self.preloaded and len(s._ram) == len(pids)
         return s
@@ -494,9 +531,9 @@ def preload_sets(sets, bands=("x",), ram_budget=None) -> bool:
         return False
     for s in sets:
         for pid in s.file_order():
-            arrs = s._arrays(pid)
             n = s.n_windows(pid)
-            s._ram[pid] = {b: np.array(arrs[b][:n]) for b in bands}      # float16 copy, sequential read
+            # float16 copy, one sequential buffered read per band (faster than page faults on a hard disk)
+            s._ram[pid] = {b: s._block(pid, b, 0, n, force_file=True) for b in bands}
         s.preloaded = True
     return True
 

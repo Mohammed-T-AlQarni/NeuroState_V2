@@ -345,6 +345,7 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
                "train_module": train_module, "code": code_commit(), "machine": machine or socket.gethostname(),
                "environment": environment(), "split_lock_sha256": pkg.lock_sha, "package": pkg.info(),
                "counts": asm.counts(), "threshold_val90": thr, "preload": bool(preload and asm.fit.preloaded),
+               "read_mode": asm.fit.read_mode, "coalesce_gap": asm.fit.coalesce_gap,
                "read_stats": read_stats, "started": started, "finished": now(),
                "minutes": round((time.time() - t0) / 60, 3), "fit_minutes": round(fit_min, 3),
                "resumed": resumed}
@@ -504,9 +505,13 @@ def main(argv=None):
     ap.add_argument("--device", default=None)
     ap.add_argument("--preload", action="store_true",
                     help="keep the fit and validation windows (float16) in RAM if they fit with a safety margin")
+    ap.add_argument("--read-mode", choices=("mmap", "file"), default=None,
+                    help="how PatientSet reads blocks (default NS_READ_MODE or mmap; 'file' is faster on a hard disk)")
     ap.add_argument("--cfg", action="append", help="key=value override of the training settings (recorded)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
+    if a.read_mode:
+        os.environ["NS_READ_MODE"] = a.read_mode          # child processes (--parallel) inherit it
     if a.job:
         st = run_one(a.job, a.data, a.results, a.train_module, a.device, a.machine, a.preload, parse_cfg(a.cfg),
                      quiet=a.quiet)
