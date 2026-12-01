@@ -1,0 +1,426 @@
+"""PC3/01: jobs.py, progress.py, run_job.py on the fake package (stub training code from _runner_stub.py)."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from experiments.epilepsy import jobs as J
+from experiments.epilepsy import run_job as R
+from experiments.epilepsy.fake_data import write_package
+from experiments.epilepsy.progress import Progress
+
+import _runner_stub as STUB
+
+REPO = Path(__file__).resolve().parents[3]
+TESTS = Path(__file__).resolve().parent
+
+
+@pytest.fixture(scope="session")
+def pkg(tmp_path_factory):
+    root = tmp_path_factory.mktemp("fakepkg") / "data"
+    write_package(root, seed=0)
+    J.write_lock(root / "splits")
+    return root
+
+
+def small_copy(pkg, dst):
+    """labels, PACKAGE_INFO and splits only (enough for lock and assembly checks)."""
+    dst.mkdir(parents=True)
+    for f in ("labels.csv", "PACKAGE_INFO.json"):
+        shutil.copy(pkg / f, dst / f)
+    shutil.copytree(pkg / "splits", dst / "splits")
+    return dst
+
+
+def child_env(tmp_path, **extra):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(REPO), str(TESTS)])
+    env["NS_CKPT"] = str(tmp_path / "ckpt")
+    env["PYTHONWARNINGS"] = "ignore"
+    env.update(extra)
+    return env
+
+
+def cli(args, tmp_path, **extra):
+    return subprocess.run([sys.executable, "-m", "experiments.epilepsy.run_job", *args, "--quiet"], cwd=REPO,
+                          env=child_env(tmp_path, **extra), capture_output=True, text=True, timeout=600)
+
+
+# ------------------------------------------------------------------------------------------ job IDs
+
+VALID = ["scr_eegnet_C_r0_f3_s0_pre", "conf_labram_C_r2_f1_s4_scratch", "l0_microstates_lr_B_r1_f2", "s1_eegnet_s3",
+         "scr_deep4_A_r0_f4_s0_scratch_rerun1", "t4_hybrid_B_r1_f0_s2_pre", "l0_spectral_gbm_A_r0_f0_rerun2",
+         "s1_cbramod_s0"]
+INVALID = ["", "scr_eegnet_C_r0_f3_s0", "scr_eegnet_D_r0_f3_s0_pre", "scr_eegnet_C_r3_f0_s0_pre",
+           "scr_eegnet_C_r0_f5_s0_pre", "scr_eegnet_C_r0_f0_s5_pre", "scr_eegnet_C_r0_f0_s0_both",
+           "scr_resnet_C_r0_f0_s0_pre", "conf_eegnet_C_r01_f0_s0_pre", "l0_eegnet_A_r0_f0",
+           "l0_spectral_lr_A_r0_f0_s0_pre", "s1_spectral_lr_s0", "x_eegnet_C_r0_f0_s0_pre",
+           "scr_eegnet_C_r0_f0_s0_pre_rerun0", "scr_eegnet_C_r0_f0_s0_pre ", "SCR_eegnet_C_r0_f0_s0_pre",
+           "scr_late_fusion_C_r0_f0_s0_pre"]
+
+
+@pytest.mark.parametrize("text", VALID)
+def test_job_id_round_trip(text):
+    job = J.parse_job_id(text)
+    assert job.id == text and J.build_job_id(job) == text
+
+
+@pytest.mark.parametrize("text", INVALID)
+def test_job_id_rejected(text):
+    with pytest.raises(J.JobIdError):
+        J.parse_job_id(text)
+
+
+def test_every_generated_job_round_trips():
+    n = 0
+    for rnd in J.ROUNDS:
+        for m in J.DEEP_MODELS:
+            for run in J.RUNS:
+                for r in range(3):
+                    for f in range(5):
+                        for s in range(5):
+                            for arm in J.ARMS:
+                                j = J.Job(rnd, m, run, r, f, s, arm)
+                                assert J.parse_job_id(J.build_job_id(j)) == j
+                                n += 1
+    assert n == 3 * 7 * 3 * 3 * 5 * 5 * 2
+
+
+def test_seeds_and_units():
+    j = J.parse_job_id("conf_eegnet_B_r2_f3_s4_pre")
+    assert j.fold_seed == 203 and j.net_seed == 4203 and j.unit == "conf_r2_f3_s4"
+    assert J.parse_job_id("s1_eegnet_s3").net_seed == 3000
+    assert J.parse_job_id("scr_hybrid_A_r0_f4_s0_scratch").level == 2
+    assert J.parse_job_id("t4_eegnet_A_r0_f4_s0_scratch").windows_folder == "windows10"
+
+
+# ------------------------------------------------------------------------------------------ lock and assembly
+
+def test_assembly_runs_A_B_C(pkg):
+    splits = {p.stem: pd.read_csv(p) for p in (pkg / "splits").glob("*.csv")}
+    for run in "ABC":
+        for f in range(5):
+            a = J.assemble(f"scr_eegnet_{run}_r0_f{f}_s0_scratch", pkg)
+            t1 = splits["t1_r0"]
+            val = set(splits[f"t1_r0_f{f}_val"].pid)
+            assert set(a.t1.pids) == set(t1.pid[t1.fold == f])
+            assert set(a.val.pids) == val
+            n_fit = (t1.fold != f).sum() - len(val)
+            extra = {"A": 0, "B": len(splits["run_B_extra"]), "C": len(splits["run_C_extra"])}[run]
+            assert len(a.fit) == n_fit + extra
+            tests = set(a.t1.pids) | set(a.t2.pids) | set(a.t3.pids)
+            assert not tests & set(a.fit.pids) and not tests & set(a.val.pids) and not val & set(a.fit.pids)
+            assert set(a.t2.pids) == set(splits["t2"].pid)
+            t3 = set(splits["t3_heldout"].pid) | (set(splits["t3_tuep"].pid) & set(a.t1.pids))
+            assert set(a.t3.pids) == t3
+            assert all(a.fit.label(p) == int(a.fit.group(p) in ("tuep_epi", "tueg_y", "tusz_y")) for p in a.fit.pids)
+            if run == "A":
+                assert set(a.fit.group(p) for p in a.fit.pids) <= {"tuep_epi", "tuep_ctrl"}
+            if run == "C":
+                assert "tuab_train" in {a.fit.group(p) for p in a.fit.pids}
+    # fake package sizes: 24 TUEP, 5 folds -> about 19 in training folds; B adds 10 epilepsy, C also 10 normals
+    a = J.assemble("scr_eegnet_C_r0_f0_s0_scratch", pkg)
+    assert a.counts()["t2"]["n"] == 4 and a.counts()["t3"]["n"] >= 2
+
+
+def test_lock_catches_changed_split(pkg, tmp_path):
+    d = small_copy(pkg, tmp_path / "pkg")
+    J.verify_split_lock(d)
+    extra = d / "splits" / "run_B_extra.csv"
+    t1 = pd.read_csv(d / "splits" / "t1_r0.csv")
+    leak = t1.pid[t1.fold == 0].iloc[0]                       # a T1 test patient of fold 0
+    with open(extra, "a") as fh:
+        fh.write(f"{leak},epilepsy\n")
+    with pytest.raises(J.LockError, match="changed since the lock"):
+        J.verify_split_lock(d)
+    with pytest.raises(J.LockError):
+        J.assemble("scr_eegnet_B_r0_f0_s0_scratch", d)
+    # even if somebody re-locks the leaked file, the assembly check refuses it
+    (d / "splits" / "LOCK.sha256").unlink()
+    J.write_lock(d / "splits")
+    with pytest.raises(J.LeakError):
+        J.assemble("scr_eegnet_B_r0_f0_s0_scratch", d)
+
+
+def test_lock_missing_or_unlisted_file(pkg, tmp_path):
+    d = small_copy(pkg, tmp_path / "pkg")
+    (d / "splits" / "extra.csv").write_text("pid\n")
+    with pytest.raises(J.LockError, match="not in LOCK"):
+        J.verify_split_lock(d)
+    (d / "splits" / "extra.csv").unlink()
+    (d / "splits" / "LOCK.sha256").unlink()
+    with pytest.raises(J.LockError, match="missing"):
+        J.verify_split_lock(d)
+
+
+def test_real_package_needs_the_locked_lock_hash(pkg, tmp_path):
+    d = small_copy(pkg, tmp_path / "pkg")
+    info = json.loads((d / "PACKAGE_INFO.json").read_text())
+    info["fake"] = False
+    (d / "PACKAGE_INFO.json").write_text(json.dumps(info))
+    with pytest.raises(J.LockError, match="not the locked version"):
+        J.verify_split_lock(d)
+    J.verify_split_lock(d, expected_lock_sha=J.sha256(d / "splits" / "LOCK.sha256"))
+
+
+# ------------------------------------------------------------------------------------------ PatientSet
+
+def test_patientset_reads_like_np_load(pkg):
+    a = J.assemble("scr_eegnet_C_r0_f1_s0_scratch", pkg)
+    s = a.fit
+    rng = np.random.default_rng(0)
+    for pid in s.pids[:6]:
+        z = np.load(s.path(pid))
+        assert isinstance(s._arrays(pid)["x"], np.memmap)
+        for band in ("x", "x_ms"):
+            w = s.windows(pid, band)
+            assert w.dtype == np.float32
+            np.testing.assert_array_equal(w, z[band].astype(np.float32))
+            idx = rng.integers(0, len(z["start_s"]), 25)            # random order, repeats
+            np.testing.assert_array_equal(s.windows_at(pid, idx, band), z[band][idx].astype(np.float32))
+        assert s.n_windows(pid) == len(z["start_s"])
+        np.testing.assert_array_equal(s.start_s(pid), z["start_s"])
+    with pytest.raises(IndexError):
+        s.windows_at(s.pids[0], [10_000])
+    with pytest.raises(ValueError):
+        s.windows(s.pids[0], "y")
+
+
+def test_windows_at_reads_contiguous_blocks(pkg):
+    s = J.assemble("scr_eegnet_A_r0_f0_s0_scratch", pkg).fit
+    pid = s.pids[0]
+    s.coalesce_gap = 0
+    s.windows_at(pid, [9, 3, 4, 5, 20, 21], "x")
+    assert s.read_stats["blocks"] == 3 and s.read_stats["windows_read"] == 6
+    s.coalesce_gap = 64                                       # gaps read through: one block
+    before = dict(s.read_stats)
+    s.windows_at(pid, [9, 3, 4, 5, 20, 21], "x")
+    assert s.read_stats["blocks"] - before["blocks"] == 1
+    assert s.read_stats["windows_read"] - before["windows_read"] == 19
+
+
+def test_first_minutes_view_and_file_order(pkg):
+    s = J.assemble("scr_eegnet_C_r0_f0_s0_scratch", pkg).fit
+    v = s.first_minutes(1)
+    pid = s.pids[0]
+    assert v.n_windows(pid) == 15 and v.windows(pid).shape[0] == 15
+    np.testing.assert_array_equal(v.windows(pid), s.windows(pid)[:15])
+    assert s.first_minutes(10).n_windows(pid) == s.n_windows(pid)         # fewer windows than 10 minutes: all
+    with pytest.raises(IndexError):
+        v.windows_at(pid, [15])
+    order = s.file_order()
+    assert order == sorted(s.pids, key=lambda p: (s.group(p), p))
+    got = [p for p, _ in s.iter_windows("x", chunk=7)]
+    assert got == order
+
+
+def test_preload_same_values_and_budget(pkg):
+    a = J.assemble("scr_hybrid_B_r0_f2_s0_scratch", pkg)
+    ref = {p: a.fit.windows(p, "x_ms") for p in a.fit.pids[:5]}
+    need = a.fit.bytes_needed(("x", "x_ms"))
+    assert need > 0
+    assert J.preload_sets([a.fit], ("x", "x_ms"), ram_budget=need - 1) is False and not a.fit.preloaded
+    assert J.preload_sets([a.fit], ("x", "x_ms"), ram_budget=need) is True and a.fit.preloaded
+    for p, w in ref.items():
+        assert a.fit._ram[p]["x_ms"].dtype == np.float16                   # kept as float16, float32 per call
+        np.testing.assert_array_equal(a.fit.windows(p, "x_ms"), w)
+        np.testing.assert_array_equal(a.fit.windows_at(p, [3, 1], "x_ms"), w[[3, 1]])
+    assert J.default_ram_budget() <= 0.5 * __import__("psutil").virtual_memory().total
+
+
+# ------------------------------------------------------------------------------------------ job list
+
+def test_make_job_list(tmp_path):
+    units = [f"scr_r0_f{f}_s0" for f in (4, 0, 1, 2, 3)]
+    assign = {u: m for u, m in zip(units, ["PC3", "PC2", "PC2", "PC5", "pool"])}
+    out = tmp_path / "jobs.csv"
+    df = J.make_job_list("scr", ["eegnet", "hybrid"], "ABC", [0], range(5), [0], J.ARMS, assign, out)
+    assert len(df) == 5 * 2 * 3 * 2 and list(df.columns) == J.JOB_COLS
+    assert df.unit.iloc[0] == "scr_r0_f4_s0" and (df.machine.iloc[:12] == "PC3").all()
+    assert pd.read_csv(out).job_id.tolist() == df.job_id.tolist()
+    assert all(J.parse_job_id(j).unit == u for j, u in zip(df.job_id, df.unit))
+    first_unit_rows = df.index[df.unit == df.unit.iloc[0]]
+    assert list(first_unit_rows) == list(range(12))                      # all versions of a unit together
+    with pytest.raises(ValueError, match="no machine"):
+        J.make_job_list("scr", ["eegnet"], "A", [0], range(5), [0], J.ARMS, {"scr_r0_f4_s0": "PC3"})
+    a = tmp_path / "assign.csv"
+    a.write_text("unit,machine\n" + "".join(f"{u},{m}\n" for u, m in assign.items()))
+    assert J.make_job_list("scr", ["eegnet"], "A", [0], range(5), [0], J.ARMS, a).machine.iloc[0] == "PC3"
+
+
+# ------------------------------------------------------------------------------------------ progress
+
+def test_progress_round_trip_rng_and_fallback(tmp_path):
+    import torch
+    p = Progress(tmp_path / "job" / "progress.pt")
+    assert p.load() is None
+    torch.manual_seed(5)
+    np.random.seed(5)
+    p.save({"epoch": 1, "w": torch.ones(3)})
+    torch.rand(2), np.random.rand(2)
+    p.save({"epoch": 2, "w": torch.full((3,), 2.0)})
+    after = (torch.rand(2), np.random.rand(2))                           # draws right after the second save
+    torch.rand(5), np.random.rand(5)
+    st = p.load(restore_rng=True)
+    assert st["epoch"] == 2 and torch.equal(st["w"], torch.full((3,), 2.0))
+    np.testing.assert_array_equal(torch.rand(2).numpy(), after[0].numpy())   # RNG back to the time of the save
+    np.testing.assert_array_equal(np.random.rand(2), after[1])
+    # broken main file (crash mid-write of another tool / disk error): the previous resume point is used
+    p.path.write_bytes(b"garbage")
+    assert p.load()["epoch"] == 1
+    assert not list(p.path.parent.glob("*.tmp*"))
+
+
+# ------------------------------------------------------------------------------------------ run_job end to end
+
+def test_run_job_end_to_end_skip_and_no_codes(pkg, tmp_path):
+    res = tmp_path / "res"
+    jid = "scr_eegnet_C_r0_f2_s0_scratch"
+    r = cli(["--job", jid, "--data", str(pkg), "--results", str(res), "--train-module", "_runner_stub",
+             "--machine", "PC3"], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = res / jid
+    for f in ("results.json", "fold_metrics.csv", "oof_predictions.csv", "val_predictions.csv", "log.txt",
+              "progress.pt"):
+        assert (out / f).is_file(), f
+    assert not (out / ".running").exists()
+    res_json = json.loads((out / "results.json").read_text())
+    for k in ("job_id", "cfg", "seeds", "code", "machine", "environment", "minutes", "split_lock_sha256"):
+        assert k in res_json
+    assert res_json["status"] == "done" and res_json["seeds"]["net_seed"] == 2
+    for k in ("gpu", "driver", "cuda", "torch", "python"):
+        assert k in res_json["environment"]
+    text = (out / "results.json").read_text() + (out / "fold_metrics.csv").read_text() + (out / "log.txt").read_text()
+    assert "fake0" not in text                                           # no patient codes outside the oof files
+    oof = pd.read_csv(out / "oof_predictions.csv")
+    assert list(oof.columns) == R.OOF_COLS
+    a = J.assemble(jid, pkg)
+    assert (oof.test == "T1").sum() == len(a.t1) and (oof.test == "T2").sum() == len(a.t2)
+    assert (oof.test == "T3").sum() == len(a.t3)
+    assert oof[R.PROB_COLS].notna().all().all() and oof.prob.between(0, 1).all()
+    fm = pd.read_csv(out / "fold_metrics.csv")
+    assert set(fm.test) == {"val", "T1", "T2", "T3"} and set(fm.score) == set(R.PROB_COLS)
+    assert "auc" not in (out / "log.txt").read_text()                    # no metrics printed (rule 14a)
+    # second run: skipped, nothing rewritten
+    mtime = (out / "results.json").stat().st_mtime_ns
+    r2 = cli(["--job", jid, "--data", str(pkg), "--results", str(res), "--train-module", "_runner_stub"], tmp_path)
+    assert r2.returncode == 0 and (out / "results.json").stat().st_mtime_ns == mtime
+
+
+def test_crash_and_resume_gives_the_same_result(pkg, tmp_path):
+    jid = "scr_shallow_B_r0_f1_s0_scratch"
+    args = ["--job", jid, "--data", str(pkg), "--train-module", "_runner_stub", "--cfg", "max_epochs=5"]
+    ref = cli(args + ["--results", str(tmp_path / "ref")], tmp_path)
+    assert ref.returncode == 0, ref.stderr
+    crash = cli(args + ["--results", str(tmp_path / "res")], tmp_path, NS_STUB_CRASH_AFTER_EPOCH="2")
+    out = tmp_path / "res" / jid
+    assert crash.returncode == 3 and (out / "progress.pt").is_file() and not (out / "results.json").exists()
+    assert (out / ".running").exists()                                   # left by the dead process: stale
+    again = cli(args + ["--results", str(tmp_path / "res")], tmp_path)
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert json.loads((out / "results.json").read_text())["resumed"] is True
+    a = pd.read_csv(tmp_path / "ref" / jid / "oof_predictions.csv")
+    b = pd.read_csv(out / "oof_predictions.csv")
+    pd.testing.assert_frame_equal(a, b, check_exact=True)
+
+
+def test_parallel_jobs_and_refusals(pkg, tmp_path):
+    ids = ["scr_eegnet_A_r0_f4_s0_scratch", "scr_eegnet_B_r0_f4_s0_scratch", "scr_eegnet_C_r0_f4_s0_scratch",
+           "l0_spectral_lr_A_r0_f4"]
+    jl = tmp_path / "jobs.csv"
+    pd.DataFrame({"job_id": ids, "unit": ["scr_r0_f4_s0"] * 3 + ["l0_r0_f4"],
+                  "machine": ["PC3", "PC3", "PC3", "PC3"]}).to_csv(jl, index=False)
+    r = cli(["--jobs", str(jl), "--machine", "PC3", "--parallel", "2", "--data", str(pkg), "--results",
+             str(tmp_path / "par"), "--train-module", "_runner_stub"], tmp_path)
+    assert r.returncode == 1                                             # the l0 job is refused
+    assert "l0_spectral_lr_A_r0_f4" in r.stdout
+    for jid in ids[:3]:
+        assert json.loads((tmp_path / "par" / jid / "results.json").read_text())["status"] == "done"
+    # the same job serially gives byte-identical predictions
+    s = cli(["--job", ids[1], "--data", str(pkg), "--results", str(tmp_path / "ser"), "--train-module",
+             "_runner_stub"], tmp_path)
+    assert s.returncode == 0
+    assert (tmp_path / "par" / ids[1] / "oof_predictions.csv").read_bytes() == \
+        (tmp_path / "ser" / ids[1] / "oof_predictions.csv").read_bytes()
+    for bad in ("s1_eegnet_s1", "t4_eegnet_A_r0_f0_s0_scratch"):
+        assert R.run_one(bad, pkg, tmp_path / "x", "_runner_stub", quiet=True) == "refused"
+
+
+def test_pretrained_arm_needs_stage1_checkpoint(pkg, tmp_path, monkeypatch):
+    monkeypatch.setenv("NS_CKPT", str(tmp_path / "ckpt"))
+    jid = "scr_eegnet_A_r0_f0_s0_pre"
+    assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", quiet=True) == "failed"
+    assert "s1_eegnet_s0.pt" in (tmp_path / "res" / jid / "log.txt").read_text()
+    (tmp_path / "ckpt").mkdir()
+    (tmp_path / "ckpt" / "s1_eegnet_s0.pt").write_bytes(b"x")
+    assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", quiet=True) == "done"
+    cfg = json.loads((tmp_path / "res" / jid / "results.json").read_text())["cfg"]
+    assert cfg["init_ckpt"].endswith("s1_eegnet_s0.pt") and cfg["arm"] == "pre"
+
+
+def test_hybrid_maps_from_fit_patients_only_and_cached(pkg, tmp_path):
+    STUB.SEEN_BY_MAPS.clear()
+    for model in ("hybrid", "seqcnn"):
+        jid = f"scr_{model}_B_r0_f3_s0_scratch"
+        assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", map_fitter=STUB.fit_maps,
+                         quiet=True) == "done"
+    assert len(STUB.SEEN_BY_MAPS) == 1                                   # fitted once per fold and run
+    a = J.assemble("scr_hybrid_B_r0_f3_s0_scratch", pkg)
+    assert STUB.SEEN_BY_MAPS[0] == a.fit.pids
+    assert (tmp_path / "res" / "maps" / "maps_B_r0_f3_windows19.npy").is_file()
+
+
+def test_predict_fallback_without_first_minutes(pkg):
+    class NoFM:
+        @staticmethod
+        def predict_patients(fitted, patients):
+            return STUB.predict_patients(fitted, patients)
+    a = J.assemble("scr_eegnet_A_r0_f0_s0_scratch", pkg)
+    fitted = STUB.fit("eegnet", a.fit, a.val, {**STUB.DEFAULTS, "seed": 0}, None)
+    got = R.predict(NoFM, fitted, a.t1)
+    want = R.predict(STUB, fitted, a.t1)
+    pd.testing.assert_frame_equal(got.sort_values("pid").reset_index(drop=True),
+                                  want.sort_values("pid").reset_index(drop=True))
+
+
+# ------------------------------------------------------------------------------------------ pool claims
+
+def _git(cwd, *a):
+    subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def test_pool_claims_earliest_wins(tmp_path, monkeypatch):
+    for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@t"), ("GIT_COMMITTER_NAME", "t"),
+                 ("GIT_COMMITTER_EMAIL", "t@t")):
+        monkeypatch.setenv(k, v)
+    remote = tmp_path / "remote.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    seed = tmp_path / "seed"
+    _git(tmp_path, "clone", "-q", str(remote), str(seed))
+    (seed / "README.md").write_text("ops\n")
+    _git(seed, "add", ".")
+    _git(seed, "commit", "-q", "-m", "init")
+    _git(seed, "push", "-q", "origin", "HEAD:main")
+    pc3, pc5 = tmp_path / "pc3", tmp_path / "pc5"
+    for d in (pc3, pc5):
+        _git(tmp_path, "clone", "-q", str(remote), str(d))
+    units = ["conf_r2_f0_s4", "conf_r2_f1_s4"]
+
+    def racing_clock():
+        # while PC3 is about to claim, PC5 claims the same unit with an earlier time and pushes first
+        R._append_and_push(pc5, "PC5", f"- {units[0]}, PC5, 2026-12-01T00:00:00.000001+00:00", "PC5: claim")
+        return "2026-12-01T00:00:00.000002+00:00"
+    got = R.claim_next_unit(pc3, "PC3", units, clock=racing_clock)
+    assert got == units[1]                                               # lost unit 0, took the next one
+    claims = R.read_claims(pc3)
+    assert R.owner(claims, units[0]) == "PC5" and R.owner(claims, units[1]) == "PC3"
+    assert any(pc == "PC3" and u == units[0] and d for _, pc, u, d in claims)   # PC3 dropped its claim
+    assert R.claim_next_unit(pc3, "PC3", units) is None                  # nothing left
+    _git(pc5, "pull", "-q", "--rebase")
+    assert R.read_claims(pc5) == R.read_claims(pc3)
