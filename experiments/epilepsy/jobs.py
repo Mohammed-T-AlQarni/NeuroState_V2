@@ -46,6 +46,8 @@ import pandas as pd
 ROUNDS = ("scr", "conf", "t4")
 RUNS = ("A", "B", "C")
 ARMS = ("scratch", "pre")
+# 3 Dec 2026: random-initialised control for the foundation model, screening round only (shared/INTERFACES.md).
+RAND_ARM = "rand"
 DEEP_MODELS = ("eegnet", "deep4", "shallow", "hybrid", "seqcnn", "labram", "cbramod")
 FOUNDATION_MODELS = ("labram", "cbramod")
 L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr")
@@ -65,7 +67,7 @@ POSITIVE = "epilepsy"
 _D = r"(0|[1-9]\d*)"
 _RERUN = r"(?:_(rerun[1-9]\d*))?"
 _RE_MAIN = re.compile(rf"^({'|'.join(ROUNDS)})_({'|'.join(DEEP_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
-                      rf"({'|'.join(ARMS)}){_RERUN}$")
+                      rf"({'|'.join(ARMS + (RAND_ARM,))}){_RERUN}$")
 _RE_L0 = re.compile(rf"^l0_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}{_RERUN}$")
 _RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS)})_s{_D}{_RERUN}$")
 
@@ -162,6 +164,8 @@ def parse_job_id(text: str) -> Job:
     if m:
         rnd, model, run, r, f, s, arm, rerun = m.groups()
         job = Job(rnd, model, run, int(r), int(f), int(s), arm, rerun)
+        if arm == RAND_ARM and not (rnd == "scr" and model in FOUNDATION_MODELS):
+            raise JobIdError(f"arm 'rand' exists only for {'/'.join(FOUNDATION_MODELS)} in the scr round: {text!r}")
     elif (m := _RE_L0.match(text)):
         model, run, r, f, rerun = m.groups()
         job = Job("l0", model, run, int(r), int(f), rerun=rerun)
@@ -702,7 +706,12 @@ def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, as
     for r, f, k in units:
         for model in models:
             for run in runs:
-                for arm in ([None] if round == "l0" else arms):
+                model_arms = list(arms)
+                if round == "scr" and model in FOUNDATION_MODELS and RAND_ARM not in model_arms:
+                    model_arms.append(RAND_ARM)          # the rand control belongs to every screening unit (3 Dec)
+                for arm in ([None] if round == "l0" else model_arms):
+                    if arm == RAND_ARM and not (round == "scr" and model in FOUNDATION_MODELS):
+                        continue
                     j = Job(round, model, run, r, f, k, arm)
                     jid = build_job_id(j)
                     if j.unit not in amap and assignment is not None:

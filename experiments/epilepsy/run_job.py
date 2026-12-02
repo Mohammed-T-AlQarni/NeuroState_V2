@@ -249,10 +249,9 @@ def build_cfg(job, train, device, overrides=None, maps=None) -> dict:
         init = ckpt_dir / f"s1_{job.model}_s{job.seed}.pt"
         if not init.is_file():
             raise Refused(f"pretrained arm needs the stage 1 checkpoint {init.name} in NS_CKPT (not found)")
+    # Full 32-bit for every model, the foundation model included (3 Dec: the bf16 check failed; rule 14).
     cfg.update({"arm": job.arm, "init_ckpt": str(init) if init else None, "seed": job.net_seed, "device": device,
-                "amp": job.model in J.FOUNDATION_MODELS, "n_chans": job.channels})
-    if job.model in J.FOUNDATION_MODELS:
-        cfg["amp_dtype"] = "bfloat16"                               # decided 29 Nov
+                "amp": False, "n_chans": job.channels})
     if maps is not None:
         cfg["maps"] = maps
     for k, v in (overrides or {}).items():

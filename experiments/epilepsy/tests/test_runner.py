@@ -118,6 +118,39 @@ def test_assembly_iterates_like_the_stand_in_dict(pkg):
     assert [sub.label_str(p) for p in sub.pids] == [labels[p] for p in a.fit.pids[:3]]
 
 
+@pytest.mark.parametrize("text", ["scr_labram_A_r0_f0_s0_rand", "scr_cbramod_C_r0_f4_s0_rand",
+                                  "scr_labram_B_r0_f2_s0_rand_rerun1"])
+def test_rand_arm_accepted_for_foundation_models_in_screening(text):
+    j = J.parse_job_id(text)
+    assert j.arm == "rand" and j.id == text and j.unit == f"scr_r{j.repeat}_f{j.fold}_s{j.seed}"
+
+
+@pytest.mark.parametrize("text", ["conf_labram_A_r0_f0_s0_rand", "t4_labram_A_r0_f0_s0_rand",
+                                  "scr_eegnet_A_r0_f0_s0_rand", "scr_hybrid_C_r0_f0_s0_rand",
+                                  "conf_cbramod_C_r2_f4_s4_rand"])
+def test_rand_arm_refused_elsewhere(text):
+    with pytest.raises(J.JobIdError):
+        J.parse_job_id(text)
+    with pytest.raises(J.JobIdError):
+        J.build_job_id(J.Job(*text.split("_")[:2], text.split("_")[2], 0, 0, 0, "rand"))
+
+
+def test_screening_job_list_adds_rand_for_the_foundation_model_only(tmp_path):
+    df = J.make_job_list("scr", ["eegnet", "labram"], "AC", [0], range(5), [0], J.ARMS, None, None)
+    rand = df[df.arm == "rand"]
+    assert set(rand.model) == {"labram"} and len(rand) == 2 * 5
+    assert (df.groupby("unit").size() == 2 * 2 + 2 * 3).all()   # eegnet 2 runs x 2 arms, labram 2 runs x 3 arms
+    conf = J.make_job_list("conf", ["labram"], "A", [0], range(5), [0], J.ARMS + ("rand",), None, None)
+    assert "rand" not in set(conf.arm)
+
+
+@pytest.mark.parametrize("model", ["eegnet", "deep4", "labram", "cbramod"])
+def test_cfg_is_32_bit_for_every_model(model):
+    job = J.parse_job_id(f"scr_{model}_A_r0_f0_s0_scratch")
+    cfg = R.build_cfg(job, train=None, device="cpu")
+    assert cfg["amp"] is False and "amp_dtype" not in cfg
+
+
 def test_seeds_and_units():
     j = J.parse_job_id("conf_eegnet_B_r2_f3_s4_pre")
     assert j.fold_seed == 203 and j.net_seed == 4203 and j.unit == "conf_r2_f3_s4"
