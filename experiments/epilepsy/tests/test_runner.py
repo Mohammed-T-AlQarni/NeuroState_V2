@@ -152,6 +152,36 @@ def test_cfg_is_accepted_by_pc2_train(model):
     T.make_cfg(R.build_cfg(job, T, "cpu"))
 
 
+def _copy_pkg(pkg, tmp_path):
+    dst = tmp_path / "pkg"
+    shutil.copytree(pkg, dst)
+    for p in dst.rglob("*"):
+        if p.is_file():
+            p.chmod(0o666)
+    return dst
+
+
+def test_fit_patients_without_windows_are_dropped_and_counted(pkg, tmp_path):
+    dst = _copy_pkg(pkg, tmp_path)
+    full = J.assemble("scr_eegnet_C_r0_f0_s0_scratch", dst)
+    extra = J.Package(dst).split("run_C_extra").pid.tolist()
+    gone = [p for p in extra if p in set(full.fit.pids)][:2]
+    for p in gone:
+        full.fit.path(p).unlink()
+    a = J.assemble("scr_eegnet_C_r0_f0_s0_scratch", J.Package(dst, verify=False))
+    assert a.extra["fit_without_windows"] == 2 and len(a.fit) == len(full.fit) - 2
+    assert not set(gone) & set(a.fit.pids)
+    assert J.assemble("scr_eegnet_A_r0_f0_s0_scratch", J.Package(dst, verify=False)).extra["fit_without_windows"] == 0
+
+
+def test_test_patient_without_windows_stops_the_job(pkg, tmp_path):
+    dst = _copy_pkg(pkg, tmp_path)
+    a = J.assemble("scr_eegnet_A_r0_f0_s0_scratch", dst)
+    a.t1.path(a.t1.pids[0]).unlink()
+    with pytest.raises(J.MissingWindowsError):
+        J.assemble("scr_eegnet_A_r0_f0_s0_scratch", J.Package(dst, verify=False))
+
+
 def test_fold_maps_takes_the_maps_from_pc4_tuple(pkg, tmp_path):
     asm = J.assemble("scr_hybrid_C_r0_f1_s0_scratch", pkg)
     maps4 = np.arange(4 * 19, dtype=np.float32).reshape(4, 19)

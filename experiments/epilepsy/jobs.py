@@ -84,6 +84,10 @@ class LeakError(AssertionError):
     pass
 
 
+class MissingWindowsError(RuntimeError):
+    """A validation or test patient has no windows file: a locked set would change, so stop (ask the director)."""
+
+
 JOB_KEYS = ("round", "model", "run", "repeat", "fold", "seed", "arm", "rerun", "job_id")
 
 
@@ -633,9 +637,20 @@ def assemble(job, data, **set_kw) -> Assembly:
         raise LeakError(f"duplicate patients in the fit set of {job.id}")
 
     folder = job.windows_folder
+    # Patients with no clean window have no windows file (PC1 checkpoint 06: 3 tusz_y patients, all in the
+    # run B / C extras). They can't be trained on, so they leave the fit set and the count is reported. A
+    # validation or test patient without windows would change a locked set: stop instead.
+    has_windows = lambda p: (pkg.root / folder / pkg.group[p] / f"{p}.npz").is_file()
+    fit_without = [p for p in fit if not has_windows(p)]
+    fit = [p for p in fit if has_windows(p)]
+    for nm, lst in (("val", val_pids), ("t1", t1_pids), ("t2", t2), ("t3", t3)):
+        n = sum(not has_windows(p) for p in set(lst))
+        if n:
+            raise MissingWindowsError(f"{n} {nm} patient(s) of {job.id} have no windows file in {folder}/")
     mk = lambda pids, nm: pkg.patient_set(sorted(pids), folder=folder, name=nm, **set_kw)
     return Assembly(job, mk(fit, "fit"), mk(val_pids, "val"), mk(t1_pids, "t1"), mk(t2, "t2"),
-                    mk(sorted(set(t3)), "t3"), lock_sha=pkg.lock_sha)
+                    mk(sorted(set(t3)), "t3"), lock_sha=pkg.lock_sha,
+                    extra={"fit_without_windows": len(fit_without)})
 
 
 # ----------------------------------------------------------------------------------------------- microstate maps
