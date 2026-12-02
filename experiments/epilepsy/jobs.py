@@ -82,6 +82,9 @@ class LeakError(AssertionError):
     pass
 
 
+JOB_KEYS = ("round", "model", "run", "repeat", "fold", "seed", "arm", "rerun", "job_id")
+
+
 @dataclass(frozen=True)
 class Job:
     round: str
@@ -127,6 +130,19 @@ class Job:
     @property
     def windows_folder(self) -> str:
         return "windows10" if self.round == "t4" else "windows19"
+
+    # Read-only mapping access with the keys of the dict that PC4's stand-in returned
+    # (tests/_jobs_local.py), so level0/ and checks/ work unchanged: job["model"], job.get("seed").
+    def __getitem__(self, key: str):
+        if key not in JOB_KEYS:
+            raise KeyError(key)
+        return self.id if key == "job_id" else getattr(self, key)
+
+    def get(self, key: str, default=None):
+        return self[key] if key in JOB_KEYS else default
+
+    def keys(self):
+        return list(JOB_KEYS)
 
 
 def _check_ranges(job: Job, text: str):
@@ -277,7 +293,7 @@ class Package:
         if missing:
             raise KeyError(f"{len(missing)} patient(s) not in labels.csv (set {name})")
         return PatientSet(pids, [int(self.label[p] == POSITIVE) for p in pids], [self.group[p] for p in pids],
-                          self.root, folder=folder, name=name, **kw)
+                          self.root, folder=folder, name=name, label_text=[self.label[p] for p in pids], **kw)
 
 
 # ----------------------------------------------------------------------------------------------- PatientSet
@@ -345,7 +361,7 @@ class PatientSet:
 
     def __init__(self, pids, labels, groups, root, folder="windows19", name="", max_windows=None,
                  coalesce_gap=None, cache_size=512, preload=False, preload_bands=("x",), ram_budget=None,
-                 read_mode=None):
+                 read_mode=None, label_text=None):
         """read_mode "mmap" (default, shared/INTERFACES.md): blocks are sliced from the memory map.
         "file": each contiguous block is read from the same bytes of the .npz with one buffered read (still the
         operating system's shared file cache; on a cold hard disk much faster than page faults, PC3/01).
@@ -356,6 +372,8 @@ class PatientSet:
             raise ValueError("pids and labels differ in length")
         self._group = dict(zip(self.pids, groups))
         self._label = dict(zip(self.pids, self.labels.tolist()))
+        # The label as written in labels.csv (e.g. "epilepsy", "no_epilepsy", "normal_eeg"), if given.
+        self._label_text = None if label_text is None else dict(zip(self.pids, label_text))
         self.root, self.folder, self.name = Path(root), folder, name
         self.max_windows = max_windows
         self.read_mode = read_mode or os.environ.get("NS_READ_MODE", "mmap")
@@ -383,6 +401,12 @@ class PatientSet:
 
     def label(self, pid) -> int:
         return self._label[pid]
+
+    def label_str(self, pid) -> str:
+        """The labels.csv label of a patient (as PC4's stand-in returned it). Sets built by Package carry it."""
+        if self._label_text is None:
+            raise ValueError("this PatientSet was built without label text (use Package.patient_set / assemble)")
+        return self._label_text[pid]
 
     def path(self, pid) -> Path:
         return self.root / self.folder / self._group[pid] / f"{pid}.npz"
@@ -490,7 +514,8 @@ class PatientSet:
         pids = list(pids)
         s = PatientSet(pids, [self._label[p] for p in pids], [self._group[p] for p in pids], self.root,
                        folder=self.folder, name=name or self.name, max_windows=self.max_windows,
-                       coalesce_gap=self.coalesce_gap, cache_size=self._cache_size, read_mode=self.read_mode)
+                       coalesce_gap=self.coalesce_gap, cache_size=self._cache_size, read_mode=self.read_mode,
+                       label_text=None if self._label_text is None else [self._label_text[p] for p in pids])
         s._ram = {p: self._ram[p] for p in pids if p in self._ram}
         s.preloaded = self.preloaded and len(s._ram) == len(pids)
         return s
@@ -556,6 +581,13 @@ class Assembly:
 
     def keys(self):
         return ["fit", "val", "t1", "t2", "t3"]
+
+    # Mapping-style iteration as in PC4's stand-in (assemble returned a dict of PatientSets).
+    def items(self):
+        return [(k, self[k]) for k in self.keys()]
+
+    def values(self):
+        return [self[k] for k in self.keys()]
 
     def sets(self) -> dict:
         return {k: self[k] for k in self.keys()}

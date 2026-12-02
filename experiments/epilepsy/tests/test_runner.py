@@ -92,6 +92,32 @@ def test_every_generated_job_round_trips():
     assert n == 3 * 7 * 3 * 3 * 5 * 5 * 2
 
 
+def test_job_reads_like_the_stand_in_dict():
+    # PC4's level0/ and checks/ were written against tests/_jobs_local.py, which returns a dict.
+    j = J.parse_job_id("l0_microstates_lr_B_r1_f2")
+    assert (j["model"], j["run"], j["repeat"], j["fold"], j["seed"]) == ("microstates_lr", "B", 1, 2, None)
+    assert j["job_id"] == "l0_microstates_lr_B_r1_f2" and j.get("arm") is None and j.get("nope", 7) == 7
+    d = J.parse_job_id("scr_eegnet_C_r0_f3_s0_pre")
+    assert d["arm"] == "pre" and {k: d[k] for k in ("round", "model")} == {"round": "scr", "model": "eegnet"}
+    assert set(d.keys()) == set(J.JOB_KEYS)
+    with pytest.raises(KeyError):
+        d["net_seed"]  # only the stand-in's keys; properties stay attributes
+    with pytest.raises(Exception):
+        d.model = "deep4"  # still frozen
+
+
+def test_assembly_iterates_like_the_stand_in_dict(pkg):
+    a = J.assemble("l0_spectral_lr_A_r0_f1", pkg)
+    assert [k for k, _ in a.items()] == a.keys() == ["fit", "val", "t1", "t2", "t3"]
+    assert all(v is a[k] for k, v in zip(a.keys(), a.values()))
+    labels = J.Package(pkg).label
+    for s in a.values():
+        assert all(s.label_str(p) == labels[p] for p in s.pids)
+        assert all((s.label_str(p) == "epilepsy") == bool(s.label(p)) for p in s.pids)
+    sub = a.fit.subset(a.fit.pids[:3])
+    assert [sub.label_str(p) for p in sub.pids] == [labels[p] for p in a.fit.pids[:3]]
+
+
 def test_seeds_and_units():
     j = J.parse_job_id("conf_eegnet_B_r2_f3_s4_pre")
     assert j.fold_seed == 203 and j.net_seed == 4203 and j.unit == "conf_r2_f3_s4"
