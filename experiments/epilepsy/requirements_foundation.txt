@@ -1,0 +1,16 @@
+# NeuroState epilepsy study: foundation-model extras (owner PC5, prompt PC5/01, 2 Dec 2026).
+# Install on top of requirements_reference.txt (and PC2's requirements_models.txt).
+#
+# No extra Python packages are needed. models/foundation.py adapts the authors' MIT-licensed model code to plain
+# PyTorch: the timm 0.4.12 helpers (drop_path, trunc_normal_) and einops rearrange are replaced, and deepspeed is
+# not used. LaBraM's own requirements.txt pins timm==0.4.12 and deepspeed==0.4.0 (with PyTorch 2.0.1); installing
+# those would not change torch or numpy here but is unnecessary, so they are not installed.
+# Uses from the reference environment: torch==2.14.1+cu130, numpy==2.5.5, scipy==1.18.1 (resample_poly).
+#
+# Pretrained weights are files, not packages. Put them in %NS_WORKSPACE%\epilepsy\foundation_weights
+# (or the folder in NS_FM_WEIGHTS); foundation.py refuses a file whose SHA-256 differs. Never commit them.
+#   labram-base.pth                  96,612,769 B  sha256 7c50583826afac76c4ab18f43d958df40496c8229accc09ed6a227c9bb57c37c
+#     https://github.com/935963004/LaBraM/raw/main/checkpoints/labram-base.pth            (code and weights: MIT)
+#   cbramod_pretrained_weights.pth   19,775,842 B  sha256 0792cb808c14e6b7a2bb2ce1dff379bc47bc54c49a779825bdfeb33bf8157178
+#     https://huggingface.co/weighting666/CBraMod/resolve/main/pretrained_weights.pth     (code MIT, weights Apache-2.0)
+# Check:  python -m experiments.epilepsy.models.foundation --where
