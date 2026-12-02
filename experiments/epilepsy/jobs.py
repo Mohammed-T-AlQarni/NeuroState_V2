@@ -652,7 +652,9 @@ def fold_maps(job, fit_set: PatientSet, fitter=None, cache_dir=None):
         return np.load(path)
     if fitter is None:
         fitter = _pc4_map_fitter()
-    maps = np.asarray(fitter(fit_set, job.fold_seed), dtype=np.float32)
+    out = fitter(fit_set, job.fold_seed)
+    # PC4's level0.microstate_lr.fit_fold_maps returns (maps [4, C], GEV, pids used); stand-ins return the maps.
+    maps = np.asarray(out[0] if isinstance(out, tuple) else out, dtype=np.float32)
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f".tmp{os.getpid()}.npy")
     np.save(tmp, maps)

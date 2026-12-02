@@ -250,8 +250,9 @@ def build_cfg(job, train, device, overrides=None, maps=None) -> dict:
         if not init.is_file():
             raise Refused(f"pretrained arm needs the stage 1 checkpoint {init.name} in NS_CKPT (not found)")
     # Full 32-bit for every model, the foundation model included (3 Dec: the bf16 check failed; rule 14).
+    # No n_chans here: PC2's train.make_cfg accepts only its own keys and reads the channel count from the data.
     cfg.update({"arm": job.arm, "init_ckpt": str(init) if init else None, "seed": job.net_seed, "device": device,
-                "amp": False, "n_chans": job.channels})
+                "amp": False})
     if maps is not None:
         cfg["maps"] = maps
     for k, v in (overrides or {}).items():

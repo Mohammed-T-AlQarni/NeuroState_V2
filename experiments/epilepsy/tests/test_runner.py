@@ -144,6 +144,22 @@ def test_screening_job_list_adds_rand_for_the_foundation_model_only(tmp_path):
     assert "rand" not in set(conf.arm)
 
 
+@pytest.mark.parametrize("model", ["eegnet", "deep4", "shallow", "hybrid", "seqcnn"])
+def test_cfg_is_accepted_by_pc2_train(model):
+    # Found in PC3/02: build_cfg added n_chans, which PC2's train.make_cfg refuses; the stub trainer hid it.
+    from experiments.epilepsy import train as T
+    job = J.parse_job_id(f"scr_{model}_C_r0_f0_s0_scratch")
+    T.make_cfg(R.build_cfg(job, T, "cpu"))
+
+
+def test_fold_maps_takes_the_maps_from_pc4_tuple(pkg, tmp_path):
+    asm = J.assemble("scr_hybrid_C_r0_f1_s0_scratch", pkg)
+    maps4 = np.arange(4 * 19, dtype=np.float32).reshape(4, 19)
+    got = J.fold_maps("scr_hybrid_C_r0_f1_s0_scratch", asm.fit,
+                      fitter=lambda s, seed: (maps4, 0.7, list(s.pids)), cache_dir=tmp_path)
+    assert got.shape == (4, 19) and np.array_equal(got, maps4)
+
+
 @pytest.mark.parametrize("model", ["eegnet", "deep4", "labram", "cbramod"])
 def test_cfg_is_32_bit_for_every_model(model):
     job = J.parse_job_id(f"scr_{model}_A_r0_f0_s0_scratch")
