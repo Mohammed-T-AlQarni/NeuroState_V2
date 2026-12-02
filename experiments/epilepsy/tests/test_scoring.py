@@ -226,3 +226,14 @@ def test_bootstrap_other_metrics_and_diff():
     same = stats.bootstrap_ci(y, a, "auc", n=100)
     again = stats.bootstrap_ci(y, a, "auc", n=100)
     np.testing.assert_array_equal(same["samples"], again["samples"])     # seeded
+
+
+def test_scoring_bootstrap_ci_is_stats_bootstrap_ci_as_a_pair():
+    from experiments.epilepsy import scoring as SC, stats as ST
+    rng = np.random.default_rng(3)
+    y = np.r_[np.ones(30, int), np.zeros(40, int)]
+    s = y * 0.4 + rng.random(70)
+    full = ST.bootstrap_ci(y, s, n=300, seed=7)
+    assert SC.bootstrap_ci(y, s, n=300, seed=7) == (full["lo"], full["hi"])
+    lo, hi = SC.bootstrap_ci(y, s, n=200)
+    assert lo < full["point"] < hi

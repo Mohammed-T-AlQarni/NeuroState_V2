@@ -166,3 +166,12 @@ def seizure_event_metrics(y, prob, start_s, thr=0.5, min_dur_s=8.0, merge_gap_s=
             "event_sensitivity": hit / len(ref) if ref else float("nan"), "false_alarms": int(fa),
             "background_hours": bg_h, "fa_per_24h": fa / bg_h * 24.0 if bg_h > 0 else float("nan"),
             "settings": {"thr": thr, "min_dur_s": min_dur_s, "merge_gap_s": merge_gap_s, "win_s": win_s}}
+
+
+def bootstrap_ci(y_true, y_score, metric="auc", n=None, seed=None, stratified=True):
+    """(lo, hi) 95% patient-bootstrap interval, the form PC4's stand-in returned (checks/dataset_detector.py).
+    One implementation: this is stats.bootstrap_ci (n and seed default to its N_BOOT and BOOT_SEED)."""
+    from experiments.epilepsy import stats   # stats imports this module
+    kw = {k: v for k, v in (("n", n), ("seed", seed)) if v is not None}
+    r = stats.bootstrap_ci(y_true, y_score, metric=metric, stratified=stratified, **kw)
+    return r["lo"], r["hi"]
