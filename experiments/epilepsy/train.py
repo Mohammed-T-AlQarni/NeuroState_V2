@@ -18,6 +18,10 @@ Training (ops repo shared/PLAN.md, *Model ladder*; NeuroState_V2 experiments/run
     pool "attention": bag mode (sampler.bag_epoch), cross-entropy on patients through gated attention.
   - class-weighted cross-entropy as a back-up (weights from the epoch's draws; 1 / 1 when balanced, as planned).
   - augmentation as run_experiment.py: amplitude x U(0.9, 1.1) per window plus N(0, 2.5 uV) noise, on x only.
+  - foundation model (labram / cbramod, PC5's models/foundation.py; 3 Dec decisions): same recipe as the
+    pretrained arm in every arm (new head at head_lr for head_epochs, then the whole network at finetune_lr):
+    arm "scratch" starts from the published weights, "pre" from the stage 1 checkpoint, "rand" (screening control
+    only) from random initialisation. Input: x in microvolts (in_uv = FM_IN_UV); 32-bit unless cfg["amp"].
   - full 32-bit (TF32 off), cudnn.deterministic = True, benchmark = False, seeds from cfg["seed"]; cfg["amp"] =
     True gives bf16 autocast (foundation model only; CNNs keep False).
   - windows are read per patient as float32 and kept as float16 (the epoch's draws only, never a full 32-bit copy).
@@ -37,9 +41,14 @@ import torch.nn as nn
 from sklearn.metrics import roc_auc_score
 
 from . import sampler
-from .models import NEEDS_MAPS, AttentionPool, build_model, pool
+from .models import FOUNDATION, NEEDS_MAPS, AttentionPool, build_model, pool
 
 WINDOWS_PER_MINUTE = 15  # 4-s windows
+
+# Microvolts per input unit for the foundation wrappers. train.py hands every model the package's windows in
+# microvolts; the fixed 1/50 scaling of the CNNs is applied inside PC2's wrappers (models/eegnet.py SCALE), not here,
+# so the foundation wrappers get microvolts too: in_uv = 1 (in_uv = 50 would be right only for x already divided by 50).
+FM_IN_UV = 1.0
 
 DEFAULTS = {
     # shared/INTERFACES.md cfg keys
@@ -66,8 +75,8 @@ def make_cfg(cfg=None):
         raise ValueError(f"unknown cfg keys: {sorted(unknown)}")
     if out["pool"] not in ("mean", "attention"):
         raise ValueError("cfg['pool'] must be 'mean' or 'attention'")
-    if out["arm"] not in ("scratch", "pre"):
-        raise ValueError("cfg['arm'] must be 'scratch' or 'pre'")
+    if out["arm"] not in ("scratch", "pre", "rand"):
+        raise ValueError("cfg['arm'] must be 'scratch', 'pre' or 'rand' (foundation model only)")
     if out["arm"] == "pre" and not out["init_ckpt"]:
         raise ValueError("the pretrained arm needs cfg['init_ckpt']")
     return out
@@ -102,7 +111,8 @@ class Fitted:
                 "epochs_run": len(self.history), "minutes": self.minutes,
                 "torch": torch.__version__, "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
-                "amp": self.cfg["amp"]}
+                "amp": self.cfg["amp"], "precision": "bf16-mixed" if self.cfg["amp"] else "fp32",
+                "model_config": getattr(self.model, "config", None)}
 
 
 # ----------------------------------------------------------------------------------------------- data access
@@ -369,7 +379,14 @@ def fit(model_name, train, val, cfg, progress=None):
     pids = list(train.pids)
     labels = np.asarray(train.labels, dtype=np.int64)
     n_chans, n_times = _shape(train, pids[0], "x" if model_name != "seqcnn" else "x_ms")
-    model = build_model(model_name, n_chans=n_chans, n_times=n_times, n_classes=2, dropout=cfg["dropout"])
+    foundation = model_name in FOUNDATION
+    if cfg["arm"] == "rand" and not foundation:
+        raise ValueError("arm 'rand' exists only for the foundation model")
+    if foundation:   # published weights only for the scratch arm; pre loads its stage 1 encoder below; rand stays random
+        kw = {"pretrained": cfg["arm"] == "scratch", "in_uv": FM_IN_UV, "amp": cfg["amp"]}
+    else:
+        kw = {"dropout": cfg["dropout"]}
+    model = build_model(model_name, n_chans=n_chans, n_times=n_times, n_classes=2, **kw)
     if model_name in NEEDS_MAPS:
         if cfg["maps"] is None:
             raise ValueError(f"{model_name} needs cfg['maps'] (the fold's training-patient microstate maps)")
@@ -382,7 +399,8 @@ def fit(model_name, train, val, cfg, progress=None):
     n_win = np.array([_n_windows(train, p) for p in pids])
     val_cache = {}
 
-    head_epochs = cfg["head_epochs"] if cfg["arm"] == "pre" else 0
+    finetune = cfg["arm"] == "pre" or foundation
+    head_epochs = cfg["head_epochs"] if finetune else 0
     st = {"phase": "head" if head_epochs else "full", "epoch": 0, "phase_epoch": 0, "best_auc": -math.inf,
           "best_epoch": 0, "bad": 0, "history": [], "done": False}
 
@@ -391,7 +409,7 @@ def fit(model_name, train, val, cfg, progress=None):
             _set_frozen(model, True)
             return _make_opt(_head_params(model, attn), cfg["head_lr"], cfg, 0)
         _set_frozen(model, False)
-        lr = cfg["finetune_lr"] if cfg["arm"] == "pre" else cfg["lr"]
+        lr = cfg["finetune_lr"] if finetune else cfg["lr"]
         return _make_opt(_train_params(model, attn), lr, cfg, cfg["max_epochs"])
 
     opt, sched = new_phase_opt(st["phase"])

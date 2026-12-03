@@ -50,7 +50,7 @@ def test_braindecode_param_counts_positive():
 
 
 def test_unknown_and_non_network_names():
-    for bad in ("late_fusion", "labram", "nonsense"):
+    for bad in ("late_fusion", "nonsense"):   # labram / cbramod are routed to PC5's wrappers (test_train_foundation)
         with pytest.raises(ValueError):
             build_model(bad)
 
