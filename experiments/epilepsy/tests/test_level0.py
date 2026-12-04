@@ -223,6 +223,9 @@ def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
         assert (out / f).is_file(), f
     oof = pd.read_csv(out / "oof_predictions.csv")
     assert list(oof.columns) == ["pid", "test", "label", "prob", "prob_1m", "prob_2m", "prob_5m", "prob_10m"]
+    assert oof.label.dtype.kind == "i" and set(oof.label) <= {0, 1}          # 1 = epilepsy (3 Dec)
+    lab = pd.read_csv(pkg / "labels.csv", dtype=str).set_index("pid").label
+    assert (oof.label == (oof.pid.map(lab) == "epilepsy").astype(int)).all()
     t1 =pd.read_csv(pkg / "splits" / "t1_r0.csv")
     assert sorted(oof.pid[oof.test == "T1"]) == sorted(t1.pid[t1.fold == 2])
     assert sorted(oof.pid[oof.test == "T2"]) == sorted(pd.read_csv(pkg / "splits" / "t2.csv").pid)
@@ -239,6 +242,7 @@ def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
     assert len(fm) == 1 and 0 <= fm.auc[0] <= 1
     val = pd.read_csv(out / "val_predictions.csv")
     assert sorted(val.pid) == sorted(pd.read_csv(pkg / "splits" / "t1_r0_f2_val.csv").pid)
+    assert val.label.dtype.kind == "i"
     if model == "microstates_lr":
         assert res["feature_info"]["map_fit_patients"] == res["counts"]["fit"]["n"]
         assert len(res["feature_info"]["koenig_match_r"]) == 4

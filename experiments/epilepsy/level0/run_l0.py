@@ -10,7 +10,7 @@ the standard results folder (shared/INTERFACES.md):
 
     NS_RESULTS/<job_id>/results.json        settings, seeds, commit, versions, timings   (may be summarised in git)
                         fold_metrics.csv    T1 metrics of this fold                        (aggregate)
-                        oof_predictions.csv pid, test, label, prob, prob_1m ... prob_10m   (NEVER in git)
+                        oof_predictions.csv pid, test, label (1 = epilepsy, 0 = not), prob, prob_1m ... prob_10m   (NEVER in git)
                         val_predictions.csv the same for the validation patients           (NEVER in git; thresholds)
                         log.txt
 
@@ -74,7 +74,7 @@ def make_model(model, seed):
 
 
 def _pred_frame(test_name, s, feats, fitted):
-    df = pd.DataFrame({"pid": s.pids, "test": test_name, "label": [s.label_str(p) for p in s.pids]})
+    df = pd.DataFrame({"pid": s.pids, "test": test_name, "label": np.asarray(s.labels, dtype=int)})
     for p in PRED_COLS:
         df[p] = fitted.predict_proba(feats[p])[:, 1] if len(s) else []
     return df
