@@ -20,6 +20,7 @@ A finished job is never overwritten (rule 15): the folder must not exist yet.
 import argparse
 import json
 import os
+import socket
 import time
 from datetime import datetime
 from pathlib import Path
@@ -80,7 +81,7 @@ def _pred_frame(test_name, s, feats, fitted):
     return df
 
 
-def run_job(job_id, data, results_root, cache_dir=None, quiet=False):
+def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=None):
     t0 = time.time()
     jobs, scoring, api_src = C.job_api()
     job = jobs.parse_job_id(job_id)
@@ -123,14 +124,18 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False):
     fm.to_csv(out / "fold_metrics.csv", index=False)
     params = (MS.LR_PARAMS if job["model"] == "microstates_lr" else
               SP.LR_PARAMS if job["model"] == "spectral_lr" else SP.GBM_PARAMS)
-    res = {"job_id": job_id, **{k: job[k] for k in ("round", "model", "run", "repeat", "fold")},
+    commit = C.code_commit()
+    res = {"job_id": job_id, "status": "done", **{k: job[k] for k in ("round", "model", "run", "repeat", "fold")},
+           "level": 0, "unit": f"l0_r{job['repeat']}_f{job['fold']}",
+           "machine": machine or os.environ.get("NS_MACHINE") or socket.gethostname(),
+           "code": {"commit": commit}, "split_lock_sha256": lock.get("lock_sha256"),
            "fold_seed": seed, "model_params": params,
            "features": ({"bands_hz": SP.BANDS, "coherence_pairs": SP.COH_PAIRS, "nperseg": SP.NPERSEG,
                          "hop": SP.HOP} if job["model"].startswith("spectral") else
                         {"K": MS.K, "max_total_peaks": MS.MAX_TOTAL_PEAKS, "n_init": MS.N_INIT, "band": "x_ms 2-20 Hz",
                          "map_order": "Koenig 2002 A-D (level0/koenig_template.py)"}),
            "feature_info": finfo, "prefix_windows": C.PREFIXES, "counts": counts, "fit_seconds": fit_s,
-           "code_commit": C.code_commit(), "package": {"fingerprint": C.package_fingerprint(data),
+           "code_commit": commit, "package": {"fingerprint": C.package_fingerprint(data),
                                                        "fake": C.is_fake(data), **lock},
            "job_api": api_src, "versions": C.env_versions(),
            "finished": datetime.now().isoformat(timespec="seconds")}
@@ -147,11 +152,12 @@ def main():
     ap.add_argument("--data", default=os.environ.get("NS_DATA"))
     ap.add_argument("--results", default=os.environ.get("NS_RESULTS"))
     ap.add_argument("--cache", help="feature cache folder (default <results>/features)")
+    ap.add_argument("--machine", default=None, help="machine name for results.json (default NS_MACHINE or host name)")
     a = ap.parse_args()
     if not a.data or not a.results:
         raise SystemExit("set NS_DATA and NS_RESULTS or pass --data / --results")
     for j in a.job:
-        print(f"written: {run_job(j, a.data, a.results, a.cache or Path(a.results) / 'features')}")
+        print(f"written: {run_job(j, a.data, a.results, a.cache or Path(a.results) / 'features', machine=a.machine)}")
 
 
 if __name__ == "__main__":
