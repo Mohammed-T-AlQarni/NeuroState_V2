@@ -24,6 +24,17 @@ def test_side_table_has_no_eeg(pkg):
     assert X.index.is_unique
 
 
+def test_side_inputs_add_side_file_and_clip(pkg):
+    meta = SV.side_inputs(pkg)
+    X, used = SV.side_table(meta)
+    assert {"duration_min", "n_recordings", "photic_removed_frac", "flat_removed_frac", "clip_frac_mean"} <= set(used)
+    assert len(X) == len(pd.read_csv(pkg / "meta.csv"))
+    in19 = meta.set_index("pid").group.map(lambda g: (pkg / "windows19" / g).is_dir())
+    clip = X["clip_frac_mean"]
+    assert clip[in19[in19].index].notna().all() and clip.dropna().between(0, 1).all()
+    assert clip[in19[~in19].index].isna().all()          # T4 / stage 1 groups have no windows19 file
+
+
 def test_side_variables_runs(pkg, tmp_path):
     s = SV.run(pkg, tmp_path / "sv", runs=("A", "C"), repeats=(0,), n_boot=200)
     for run in ("A", "C"):

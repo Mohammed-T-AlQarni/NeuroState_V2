@@ -1,8 +1,9 @@
 """Shortcut check 1: can side variables alone (no EEG) tell epilepsy from control? (PC4; ops prompt PC4/01, step 5)
 
 In the 24 Nov test, header facts alone gave AUC 0.70, so this check is required. Features from meta.csv:
-age, sex, recording year, montage, original sampling rate, clean minutes / windows (recording duration), plus
-`duration_min` and `n_recordings` when the package has them (the 28 Nov interface's meta.csv does not).
+age, sex, recording year, montage, original sampling rate, clean minutes / windows (recording duration), plus from
+side_variables.csv (30 Nov) the raw duration, number of recordings, photic and flat shares removed, and the mean
+`clip_frac` of the patient's clean windows (side_inputs).
 Categorical columns are one-hot encoded; missing values stay NaN (LightGBM handles them).
 
 For every training run (A, B, C), repeat (r0-r2) and T1 fold: fit on the fold's training patients (fit + val, as
@@ -27,8 +28,38 @@ import pandas as pd
 
 from experiments.epilepsy.level0 import common as C
 
-NUM_COLS = ["age", "year", "sfreq_orig", "minutes", "n_windows", "duration_min", "n_recordings"]
+NUM_COLS = ["age", "year", "sfreq_orig", "minutes", "n_windows", "duration_min", "n_recordings",
+            "photic_removed_frac", "flat_removed_frac", "clip_frac_mean"]
 CAT_COLS = ["sex", "montage"]
+SIDE_FILE_COLS = ["duration_min", "n_recordings", "photic_removed_frac", "flat_removed_frac"]   # side_variables.csv
+
+
+def clip_fraction(data, meta: pd.DataFrame) -> pd.Series:
+    """Mean `clip_frac` (share of samples clipped at +/- 800 uV) over a patient's clean windows. Reads only the
+    small `clip_frac` member of each windows19/<group>/<pid>.npz, never the EEG."""
+    out = {}
+    for pid, grp in zip(meta.pid, meta.group):
+        f = Path(data) / "windows19" / grp / f"{pid}.npz"
+        if f.is_file():
+            with np.load(f) as z:
+                if "clip_frac" in z.files:
+                    out[pid] = float(np.asarray(z["clip_frac"], dtype=np.float64).mean())
+    return pd.Series(out, name="clip_frac_mean", dtype=float)
+
+
+def side_inputs(data) -> pd.DataFrame:
+    """meta.csv + side_variables.csv (raw duration, recordings, photic / flat shares; 30 Nov) + mean clip_frac."""
+    data = Path(data)
+    meta = pd.read_csv(data / "meta.csv")
+    side = data / "side_variables.csv"
+    if side.is_file():
+        sv = pd.read_csv(side)
+        meta = meta.drop(columns=[c for c in SIDE_FILE_COLS if c in meta.columns and c in sv.columns])
+        meta = meta.merge(sv[["pid"] + [c for c in SIDE_FILE_COLS if c in sv.columns]], on="pid", how="left",
+                          validate="1:1")
+    if "group" in meta.columns:
+        meta = meta.merge(clip_fraction(data, meta), left_on="pid", right_index=True, how="left")
+    return meta
 GBM_PARAMS = {"n_estimators": 200, "learning_rate": 0.05, "num_leaves": 7, "min_child_samples": 5,
               "class_weight": "balanced", "n_jobs": 4, "deterministic": True, "force_row_wise": True, "verbose": -1}
 
@@ -48,7 +79,7 @@ def run(data, out=None, runs=("A", "B", "C"), repeats=(0, 1, 2), n_folds=5, n_bo
     jobs, scoring, api_src = C.job_api()
     data = Path(data)
     lock = C.check_split_lock(data)
-    X, used = side_table(pd.read_csv(data / "meta.csv"))
+    X, used = side_table(side_inputs(data))
     rows, summary = [], {"runs": {}}
     for run_ in runs:
         per = {}
