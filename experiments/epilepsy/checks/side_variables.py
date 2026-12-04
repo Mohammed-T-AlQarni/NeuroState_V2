@@ -54,7 +54,7 @@ def run(data, out=None, runs=("A", "B", "C"), repeats=(0, 1, 2), n_folds=5, n_bo
         per = {}
         for r in repeats:
             for f in range(n_folds):
-                job = jobs.parse_job_id(f"l0_side_{run_}_r{r}_f{f}")
+                job = jobs.parse_job_id(f"l0_spectral_lr_{run_}_r{r}_f{f}")   # a real L0 ID: same patient sets
                 s = jobs.assemble(job, data)
                 tr = s["fit"].pids + s["val"].pids
                 ytr = np.r_[s["fit"].labels, s["val"].labels]

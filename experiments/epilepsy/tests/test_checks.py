@@ -11,7 +11,10 @@ from experiments.epilepsy.checks import side_variables as SV
 
 @pytest.fixture(scope="module")
 def pkg(tmp_path_factory):
-    return fd.write_package(tmp_path_factory.mktemp("chk_pkg") / "data", seed=0)
+    from experiments.epilepsy import jobs
+    root = fd.write_package(tmp_path_factory.mktemp("chk_pkg") / "data", seed=0)
+    jobs.write_lock(root / "splits")                    # splits/LOCK.sha256 the way PC1 / PC3 write it
+    return root
 
 
 def test_side_table_has_no_eeg(pkg):
