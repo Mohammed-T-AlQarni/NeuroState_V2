@@ -52,8 +52,9 @@ def _sets_features(model, sets, data, seed, cache_dir, log):
         feats = {k: {p: tab[p].loc[s.pids].to_numpy() for p in PRED_COLS} for k, s in sets.items()}
         return feats, info
     t = time.time()
-    maps, gev, used = MS.fit_fold_maps(sets["fit"], seed)
+    maps, gev, used, match = MS.fit_fold_maps(sets["fit"], seed)
     info.update(map_fit_seconds=round(time.time() - t, 2), gev=round(float(gev), 4),
+                koenig_match_r=[round(float(v), 4) for v in match], map_order="Koenig 2002 A-D",
                 map_fit_patients=len(used), map_fit_set="fit (training patients of the fold only)")
     assert set(used) == set(sets["fit"].pids)
     t = time.time()
@@ -126,7 +127,8 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False):
            "fold_seed": seed, "model_params": params,
            "features": ({"bands_hz": SP.BANDS, "coherence_pairs": SP.COH_PAIRS, "nperseg": SP.NPERSEG,
                          "hop": SP.HOP} if job["model"].startswith("spectral") else
-                        {"K": MS.K, "max_peaks": MS.MAX_PEAKS, "n_init": MS.N_INIT, "band": "x_ms 2-20 Hz"}),
+                        {"K": MS.K, "max_total_peaks": MS.MAX_TOTAL_PEAKS, "n_init": MS.N_INIT, "band": "x_ms 2-20 Hz",
+                         "map_order": "Koenig 2002 A-D (level0/koenig_template.py)"}),
            "feature_info": finfo, "prefix_windows": C.PREFIXES, "counts": counts, "fit_seconds": fit_s,
            "code_commit": C.code_commit(), "package": {"fingerprint": C.package_fingerprint(data),
                                                        "fake": C.is_fake(data), **lock},

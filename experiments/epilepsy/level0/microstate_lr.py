@@ -1,9 +1,11 @@
 """Level 0 microstates + logistic regression (PC4; ops prompt PC4/01, step 3).
 
 Reuses experiments/microstates.py (the Alzheimer's study code) with its settings:
-  - GFP peaks of the 2-20 Hz band `x_ms`, at most MAX_PEAKS = 1500 per patient (random subset, fold seed);
+  - GFP peaks of the 2-20 Hz band `x_ms`, at most MAX_TOTAL_PEAKS = 200,000 in total, the same number per
+    training patient (DECISIONS 3 Dec; replaces the 1500-per-patient cap of PC4/01), seeded;
   - maps: Pycrostates modified k-means, K = 4, n_init = 20, max_iter = 300, polarity-invariant, fitted on the
-    pooled peaks of the fold's TRAINING patients only (never validation, T1 test, T2 or T3 patients);
+    pooled peaks of the fold's TRAINING patients only (never validation, T1 test, T2 or T3 patients), then put
+    in Koenig 2002 A-D order (koenig_template.py; the match |r| values are returned);
   - backfitting: label = argmax |spatial correlation| with the 4 maps, no smoothing (min segment 0);
   - the 24 features of microstates.features(): coverage, mean duration, occurrence per state, 12 transitions;
   - LogisticRegression(C=0.5, class_weight="balanced") after StandardScaler, as in run_experiment.py.
@@ -28,21 +30,125 @@ FEATURE_NAMES = list(msx.FEATURE_NAMES)
 
 
 def patient_peaks(x_ms, rng):
-    """x_ms: [n_win, 19, 512] -> (19, <= MAX_PEAKS) maps at GFP peaks, found window by window."""
-    peaks = np.concatenate([msx.gfp_peaks(np.asarray(w, dtype=np.float64)) for w in x_ms], axis=1)
+    """x_ms: [n_win, 19, 512] -> (19, <= MAX_PEAKS) maps at GFP peaks, found window by window.
+    (Per-patient cap of PC4/01; the shared map function uses the total cap below.)"""
+    peaks = all_peaks(x_ms)
     if peaks.shape[1] > MAX_PEAKS:
         peaks = peaks[:, np.sort(rng.choice(peaks.shape[1], MAX_PEAKS, replace=False))]
     return peaks
 
 
-def fit_fold_maps(train_set, seed, load=None):
-    """Maps from the GFP peaks of the training patients only. Returns (maps [4, 19], GEV, pids used)."""
-    rng = np.random.default_rng(seed)
+# ------------------------------------------------------------------------- shared map function (3 Dec)
+MAX_TOTAL_PEAKS = 200_000            # GFP peaks in total over the training patients (DECISIONS 3 Dec)
+KEEP_FACTOR = 4                      # first pass keeps up to 4 x the equal share per patient
+
+
+def all_peaks(x_ms) -> np.ndarray:
+    """(19, n) maps at every GFP peak, window by window (a peak never spans two windows)."""
+    p = [msx.gfp_peaks(np.asarray(w, dtype=np.float64)) for w in x_ms]
+    return np.concatenate(p, axis=1) if p else np.zeros((len(CH19), 0))
+
+
+def peak_shares(counts, total, rng) -> np.ndarray:
+    """Equal number of peaks per patient, at most `total` overall: q per patient (all of a patient's peaks
+    if fewer), q as large as possible; the remainder (< number of patients with more than q) goes one
+    each to patients picked at random (seeded) among those with peaks left. Shares differ by at most 1."""
+    c = np.asarray(counts, dtype=np.int64)
+    if c.sum() <= total:
+        return c.copy()
+    lo, hi = 0, int(c.max())                      # largest q with sum(min(c, q)) <= total
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        lo, hi = (mid, hi) if np.minimum(c, mid).sum() <= total else (lo, mid - 1)
+    share = np.minimum(c, lo)
+    extra = total - int(share.sum())
+    if extra > 0:
+        more = np.flatnonzero(c > lo)
+        share[rng.choice(more, extra, replace=False)] += 1
+    return share
+
+
+def _patient_rng(seed, i):
+    return np.random.default_rng([int(seed), int(i)])
+
+
+def pooled_peaks(pids, load, seed, total=MAX_TOTAL_PEAKS):
+    """GFP peaks of the training patients, at most `total` in all, equal per patient (peak_shares).
+    Each patient's subset is the first `share` entries of a seeded permutation of all its peaks, so it
+    depends on the seed and the patient's position only. A patient whose share exceeds what the first pass
+    kept (many patients with few peaks) is read again. Returns (list of (19, share_i) arrays, shares)."""
+    n = max(len(pids), 1)
+    keep = max(1, KEEP_FACTOR * (total // n))
+    kept, counts = [], []
+    for i, pid in enumerate(pids):
+        p = all_peaks(load(pid))
+        perm = _patient_rng(seed, i).permutation(p.shape[1])[:keep]
+        kept.append(p[:, perm])
+        counts.append(p.shape[1])
+    shares = peak_shares(counts, total, np.random.default_rng([int(seed), 2**31 - 1]))
+    out = []
+    for i, pid in enumerate(pids):
+        s = int(shares[i])
+        if s > kept[i].shape[1]:                  # second pass: same permutation, longer prefix
+            p = all_peaks(load(pid))
+            kept[i] = p[:, _patient_rng(seed, i).permutation(p.shape[1])]
+        out.append(kept[i][:, :s])
+        kept[i] = None
+    return out, shares
+
+
+def order_to_template(maps, template):
+    """Put fitted maps in template (Koenig A-D) order: |r| of each fitted map with each template map
+    (both average-referenced), one-to-one assignment maximising the summed |r|, sign flipped so r > 0.
+    Returns (ordered maps [K, C], match |r| [K] in template order)."""
+    from scipy.optimize import linear_sum_assignment
+    a = msx._unit(np.asarray(maps, dtype=np.float64), 1)
+    t = msx._unit(np.asarray(template, dtype=np.float64), 1)
+    r = a @ t.T                                   # [fitted, template]
+    rows, cols = linear_sum_assignment(-np.abs(r))
+    out = np.empty_like(np.asarray(maps, dtype=np.float64))
+    match = np.empty(len(cols))
+    for i, j in zip(rows, cols):
+        s = 1.0 if r[i, j] >= 0 else -1.0
+        out[j] = s * np.asarray(maps[i], dtype=np.float64)
+        match[j] = abs(r[i, j])
+    return out, match
+
+
+def _template_for(train_set):
+    """The local Koenig copy; for a FAKE package without one, the synthetic stand-in."""
+    from experiments.epilepsy.level0 import koenig_template as KT
+    try:
+        return KT.load_template()
+    except (FileNotFoundError, RuntimeError):
+        root = getattr(train_set, "root", None)
+        if root is not None and _is_fake(root):
+            return KT.synthetic_template()
+        raise
+
+
+def _is_fake(root) -> bool:
+    import json
+    from pathlib import Path
+    try:
+        return bool(json.loads((Path(root) / "PACKAGE_INFO.json").read_text()).get("fake", False))
+    except (OSError, ValueError):
+        return False
+
+
+def fit_fold_maps(train_set, seed, load=None, template=None):
+    """THE shared map function (shared/INTERFACES.md; DECISIONS 3 Dec). Maps from the GFP peaks of the
+    training patients only: at most MAX_TOTAL_PEAKS peaks in total, equal per patient (pooled_peaks), Pycrostates
+    modified k-means (K = 4, n_init = 20), then Koenig 2002 A-D order (order_to_template).
+    Returns (maps [4, 19] in A-D order, GEV, pids used, match |r| [4]); callers that take out[0] or unpack
+    the first three items are unaffected."""
     load = load or (lambda pid: train_set.windows(pid, band="x_ms"))
     used = list(train_set.pids)
-    peaks = [patient_peaks(load(pid), rng) for pid in used]
+    peaks, _ = pooled_peaks(used, load, seed)
     maps, gev = msx.fit_maps(peaks, CH19, SFREQ, seed=seed, n_init=N_INIT)
-    return maps, gev, used
+    tpl = _template_for(train_set) if template is None else template
+    maps, match = order_to_template(maps, tpl)
+    return maps, gev, used, match
 
 
 def contiguous_runs(start_s, win_s=WIN / SFREQ):

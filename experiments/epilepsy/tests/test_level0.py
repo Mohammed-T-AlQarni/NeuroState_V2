@@ -15,7 +15,10 @@ from experiments.epilepsy.level0 import spectral as SP
 
 @pytest.fixture(scope="module")
 def pkg(tmp_path_factory):
-    return fd.write_package(tmp_path_factory.mktemp("l0_pkg") / "data", seed=0)
+    root = fd.write_package(tmp_path_factory.mktemp("l0_pkg") / "data", seed=0)
+    jobs, _, _ = C.job_api()
+    jobs.write_lock(root / "splits")                    # splits/LOCK.sha256 the way PC1 / PC3 write it
+    return root
 
 
 @pytest.fixture
@@ -23,12 +26,7 @@ def fast_ms(monkeypatch):
     """Fewer k-means restarts and peaks: same code path, test-sized."""
     monkeypatch.setattr(MS, "N_INIT", 2)
     monkeypatch.setattr(MS, "MAX_PEAKS", 200)
-
-
-def _lock(pkg):
-    sp = pkg / "splits"
-    lines = [f"{C.sha256(p)}  {p.name}" for p in sorted(sp.glob("*.csv"))]
-    (sp / "LOCK.sha256").write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(MS, "MAX_TOTAL_PEAKS", 4000)
 
 
 def _x(pkg, group_glob="tuep_epi"):
@@ -133,23 +131,99 @@ def test_maps_fitted_on_training_patients_only(pkg, fast_ms):
         seen.append(pid)
         return s["fit"].windows(pid, band="x_ms")
 
-    _, _, used = MS.fit_fold_maps(s["fit"], seed=103, load=load)
-    assert sorted(seen) == sorted(used) == sorted(s["fit"].pids)
+    maps, _, used, match = MS.fit_fold_maps(s["fit"], seed=103, load=load)
+    assert sorted(set(seen)) == sorted(used) == sorted(s["fit"].pids)
     others = set(s["val"].pids) | set(s["t1"].pids) | set(s["t2"].pids) | set(s["t3"].pids)
     assert not (set(seen) & others)
+    assert maps.shape == (4, 19) and match.shape == (4,) and ((match >= 0) & (match <= 1 + 1e-9)).all()
+
+
+# --------------------------------------------------------------------------- shared map function (3 Dec)
+def test_koenig_order_recovers_shuffled_flipped_template():
+    from experiments.epilepsy.level0 import koenig_template as KT
+    tpl = KT.synthetic_template()
+    rng = np.random.default_rng(1)
+    perm = rng.permutation(4)
+    sign = np.array([-1.0, 1.0, -1.0, -1.0])
+    shuffled = 3.7 * sign[:, None] * tpl[perm]                   # any order, sign and scale
+    out, match = MS.order_to_template(shuffled, tpl)
+    np.testing.assert_allclose(match, 1.0, atol=1e-12)
+    np.testing.assert_allclose(msx._unit(out, 1), msx._unit(tpl, 1), atol=1e-12)   # A-D order, r = +1
+
+
+def test_koenig_order_with_the_real_template_if_present():
+    from experiments.epilepsy.level0 import koenig_template as KT
+    try:
+        tpl = KT.load_template()
+    except (FileNotFoundError, RuntimeError):
+        pytest.skip("local Koenig template not made on this PC")
+    assert tpl.shape == (4, 19)
+    out, match = MS.order_to_template(-tpl[[2, 0, 3, 1]], tpl)
+    np.testing.assert_allclose(match, 1.0, atol=1e-12)
+    np.testing.assert_allclose(out, tpl, atol=1e-12)
+
+
+def test_no_local_template_fake_only(pkg, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from experiments.epilepsy.level0 import koenig_template as KT
+    monkeypatch.setenv("NS_KOENIG", str(tmp_path / "missing.json"))
+    np.testing.assert_array_equal(MS._template_for(SimpleNamespace(root=pkg)), KT.synthetic_template())
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "PACKAGE_INFO.json").write_text('{"fake": false}')
+    with pytest.raises(FileNotFoundError):
+        MS._template_for(SimpleNamespace(root=real))         # a real package never uses the stand-in
+
+
+def test_peak_shares_cap_and_equal():
+    rng = np.random.default_rng(0)
+    counts = rng.integers(50, 6000, 400)
+    counts[:30] = rng.integers(0, 40, 30)                         # some patients with very few peaks
+    sh = MS.peak_shares(counts, 200_000, np.random.default_rng(5))
+    assert sh.sum() == 200_000 and (sh <= counts).all()
+    short = sh < counts                                           # patients not giving all their peaks
+    assert sh[short].max() - sh[short].min() <= 1                 # equal shares (up to the remainder)
+    assert (sh[~short] <= sh[short].min() + 1).all()              # the few-peak patients gave all theirs
+    np.testing.assert_array_equal(MS.peak_shares(counts, 10**9, rng), counts)    # under the cap: all
+    np.testing.assert_array_equal(sh, MS.peak_shares(counts, 200_000, np.random.default_rng(5)))
+
+
+def test_pooled_peaks_total_cap_and_second_pass():
+    rng = np.random.default_rng(3)
+    n_win = {f"p{i}": (1 if i < 8 else 30) for i in range(20)}    # 8 short patients -> second pass for others
+    data = {p: rng.standard_normal((n, 19, 512)) for p, n in n_win.items()}
+    pids = list(data)
+    total = 4000
+    peaks, sh = MS.pooled_peaks(pids, data.__getitem__, seed=7, total=total)
+    assert sum(p.shape[1] for p in peaks) == sh.sum() == total
+    assert [p.shape[1] for p in peaks] == list(sh)
+    full = np.array([MS.all_peaks(data[p]).shape[1] for p in pids])
+    short = sh < full
+    assert short.any() and sh[short].max() - sh[short].min() <= 1
+    again, _ = MS.pooled_peaks(pids, data.__getitem__, seed=7, total=total)
+    for a, b in zip(peaks, again):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_same_seed_same_maps(pkg, fast_ms):
+    jobs, _, _ = C.job_api()
+    fit = jobs.assemble(jobs.parse_job_id("l0_microstates_lr_A_r0_f0"), pkg)["fit"]
+    a = MS.fit_fold_maps(fit, seed=0)
+    b = MS.fit_fold_maps(fit, seed=0)
+    np.testing.assert_array_equal(a[0], b[0])
+    np.testing.assert_array_equal(a[3], b[3])
 
 
 # --------------------------------------------------------------------------- one job end to end
 @pytest.mark.parametrize("model,run", [("spectral_lr", "A"), ("spectral_gbm", "B"), ("microstates_lr", "C")])
 def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
-    _lock(pkg)
     job_id = f"l0_{model}_{run}_r0_f2"
     out = RL.run_job(job_id, pkg, tmp_path / "results", cache_dir=tmp_path / "features", quiet=True)
     for f in ("results.json", "fold_metrics.csv", "oof_predictions.csv", "val_predictions.csv", "log.txt"):
         assert (out / f).is_file(), f
     oof = pd.read_csv(out / "oof_predictions.csv")
     assert list(oof.columns) == ["pid", "test", "label", "prob", "prob_1m", "prob_2m", "prob_5m", "prob_10m"]
-    t1 = pd.read_csv(pkg / "splits" / "t1_r0.csv")
+    t1 =pd.read_csv(pkg / "splits" / "t1_r0.csv")
     assert sorted(oof.pid[oof.test == "T1"]) == sorted(t1.pid[t1.fold == 2])
     assert sorted(oof.pid[oof.test == "T2"]) == sorted(pd.read_csv(pkg / "splits" / "t2.csv").pid)
     assert set(pd.read_csv(pkg / "splits" / "t3_heldout.csv").pid) <= set(oof.pid[oof.test == "T3"])
@@ -167,6 +241,7 @@ def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
     assert sorted(val.pid) == sorted(pd.read_csv(pkg / "splits" / "t1_r0_f2_val.csv").pid)
     if model == "microstates_lr":
         assert res["feature_info"]["map_fit_patients"] == res["counts"]["fit"]["n"]
+        assert len(res["feature_info"]["koenig_match_r"]) == 4
     with pytest.raises(SystemExit):                       # rule 15: never overwritten
         RL.run_job(job_id, pkg, tmp_path / "results", quiet=True)
 
@@ -178,8 +253,7 @@ def test_job_deterministic(pkg, tmp_path):
 
 
 def test_changed_split_file_is_refused(pkg, tmp_path):
-    _lock(pkg)
-    t2 = pkg / "splits" / "t2.csv"
+    t2 =pkg / "splits" / "t2.csv"
     keep = t2.read_bytes()
     try:
         t2.write_bytes(keep + b"\n")
