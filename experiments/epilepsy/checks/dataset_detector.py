@@ -43,6 +43,11 @@ def run(data, out=None, cache_dir=None, n_boot=2000):
     rows, summary = [], {"pairs": {}}
     for g1, g0 in PAIRS:
         sub = labels[labels.group.isin([g1, g0]) & ~labels.pid.isin(never)].sort_values("pid")
+        # patients without a windows file (no clean window; 3 tusz_y patients, PC3/02) are dropped and counted,
+        # as jobs.assemble does for fit patients
+        has = sub.apply(lambda r: (data / "windows19" / r.group / f"{r.pid}.npz").is_file(), axis=1)
+        dropped = sub[~has].group.value_counts().to_dict()
+        sub = sub[has]
         pids, y = sub.pid.tolist(), (sub.group == g1).astype(int).to_numpy()
         X = SP.spectral_table(data, pids, sub.group.tolist(), cache_dir=cache_dir)["prob"].to_numpy()
         prob = np.zeros(len(y))
@@ -53,7 +58,8 @@ def run(data, out=None, cache_dir=None, n_boot=2000):
         lo, hi = scoring.bootstrap_ci(y, prob, n=n_boot)
         key = f"{g1}_vs_{g0}"
         summary["pairs"][key] = {"auc": round(auc, 4), "ci95": [round(lo, 4), round(hi, 4)],
-                                 f"n_{g1}": int(y.sum()), f"n_{g0}": int((1 - y).sum())}
+                                 f"n_{g1}": int(y.sum()), f"n_{g0}": int((1 - y).sum()),
+                                 "dropped_without_windows": {k: int(v) for k, v in dropped.items()}}
         rows += [{"pair": key, "pid": p, "y": int(a), "prob": float(b)} for p, a, b in zip(pids, y, prob)]
     summary.update(features="level0 spectral (179, all clean minutes)", model="LightGBM",
                    model_params=SP.GBM_PARAMS, cv={"folds": N_FOLDS, "seed": CV_SEED, "unit": "patient"},

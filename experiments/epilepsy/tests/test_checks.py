@@ -55,3 +55,16 @@ def test_dataset_detector_runs(pkg, tmp_path):
     oof = pd.read_csv(tmp_path / "dd" / "oof_dataset_detector.csv")
     assert not (set(oof.pid) & never)
     assert s["pairs"]["tuab_train_vs_tuep_ctrl"]["n_tuab_train"] == 10
+
+
+def test_dataset_detector_drops_patients_without_windows(pkg, tmp_path):
+    import shutil
+    cp = tmp_path / "data"
+    shutil.copytree(pkg, cp)
+    never = set(pd.read_csv(cp / "splits" / "t2.csv").pid) | set(pd.read_csv(cp / "splits" / "t3_heldout.csv").pid)
+    files = [f for f in sorted((cp / "windows19" / "tusz_y").glob("*.npz")) if f.stem not in never]
+    n_before = len(files)
+    files[0].unlink()
+    s = DD.run(cp, None, cache_dir=tmp_path / "cache", n_boot=50)
+    v = s["pairs"]["tusz_y_vs_tuep_epi"]
+    assert v["dropped_without_windows"] == {"tusz_y": 1} and v["n_tusz_y"] == n_before - 1
