@@ -15,8 +15,11 @@ progress.pt. Nothing metric-like is printed (rule 14a; screening choices use val
   cbramod) always run alone.
 - Jobs are taken unit by unit (jobs.csv is ordered so); --pool then claims unclaimed shared-pool units through the
   ops repo (PCn/units/claims.md: commit, pull --rebase, push, earliest claim wins; shared/INTERFACES.md).
-- Level 0 (l0_...) jobs are PC4's (level0/run_l0.py) and are refused here; stage 1 (s1_...) needs PC1's stage1.py
-  and T4 (t4_...) waits for the director's T4 prompt: both are refused for now.
+- Stage 1 (s1_<model>_s<k>) jobs are run by PC1's stage1.run_s1_job (3 Dec), which does its own skip / resume,
+  .running lock and results folder; pool claims and --parallel work for them as for any other job.
+- Level 0 (l0_...) jobs are PC4's (level0/run_l0.py) and are refused here; T4 (t4_...) waits for the director's
+  T4 prompt and is refused for now.
+- The code commit is read with git (NS_GIT, then git on the PATH) or, without git, straight from .git (4 Dec).
 """
 from __future__ import annotations
 
@@ -96,16 +99,59 @@ def is_done(out: Path) -> bool:
         return False
 
 
+def git_executables():
+    """git commands to try, in order: $NS_GIT (a full path to git.exe), then git on the PATH."""
+    return [e for e in (os.environ.get("NS_GIT"), "git") if e]
+
+
+def read_git_head(repo=REPO) -> tuple:
+    """(commit, branch) straight from .git, without running git: HEAD, then the loose ref or packed-refs
+    (as level0/common.code_commit). (None, None) if it can't be read."""
+    g = Path(repo) / ".git"
+    try:
+        if g.is_file():                                   # a worktree: ".git" holds "gitdir: <path>"
+            g = (Path(repo) / g.read_text().split(":", 1)[1].strip()).resolve()
+        head = (g / "HEAD").read_text().strip()
+        if not head.startswith("ref:"):
+            return head, None                             # detached HEAD
+        ref = head.split(" ", 1)[1].strip()
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        common = g
+        if (g / "commondir").is_file():                   # worktrees keep refs in the main .git
+            common = (g / (g / "commondir").read_text().strip()).resolve()
+        for base in (g, common):
+            if (base / ref).is_file():
+                return (base / ref).read_text().strip(), branch
+        for base in (g, common):
+            pr = base / "packed-refs"
+            if pr.is_file():
+                for line in pr.read_text().splitlines():
+                    if line.endswith(" " + ref) and not line.startswith(("#", "^")):
+                        return line.split(" ")[0], branch
+        return None, branch
+    except (OSError, IndexError):
+        return None, None
+
+
 def code_commit(repo=REPO) -> dict:
+    """{"commit", "branch", "dirty", "source"}: git if it runs, else .git read directly; "unknown" only if both fail."""
     def git(*a):
-        try:
-            r = subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, timeout=30)
-            return r.stdout.strip() if r.returncode == 0 else None
-        except (OSError, subprocess.SubprocessError):
-            return None
-    status = git("status", "--porcelain", "--untracked-files=no")
-    return {"commit": git("rev-parse", "HEAD") or "unknown", "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
-            "dirty": bool(status) if status is not None else None}
+        for exe in git_executables():
+            try:
+                r = subprocess.run([exe, *a], cwd=repo, capture_output=True, text=True, timeout=30)
+                if r.returncode == 0:
+                    return r.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                continue
+        return None
+    commit = git("rev-parse", "HEAD")
+    if commit:
+        status = git("status", "--porcelain", "--untracked-files=no")
+        return {"commit": commit, "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+                "dirty": bool(status) if status is not None else None, "source": "git"}
+    commit, branch = read_git_head(repo)
+    return {"commit": commit or "unknown", "branch": branch, "dirty": None,   # dirty needs git: not known here
+            "source": ".git (git not found)" if commit else "unknown"}
 
 
 def environment() -> dict:
@@ -275,8 +321,6 @@ def set_determinism(seed):
 def check_runnable(job):
     if job.round == "l0":
         raise Refused("Level 0 jobs are run by PC4's level0/run_l0.py, not here")
-    if job.round == "s1":
-        raise Refused("stage 1 jobs need PC1's stage1.py (not on NeuroState_V2 yet)")
     if job.round == "t4":
         raise Refused("T4 jobs wait for the director's T4 prompt (T4 is opened once, at the end)")
 
@@ -286,6 +330,10 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
     """Run one job. Returns 'done', 'skipped' (finished before), 'busy' (another live process runs it),
     'refused' or 'failed'."""
     job = J.parse_job_id(job_id)
+    if job.round == "s1":
+        # PC1's stage1.run_s1_job does the skip / resume, the .running lock and the results folder itself (3 Dec).
+        from experiments.epilepsy import stage1
+        return stage1.run_s1_job(job_id, data, results, device, machine, cfg_overrides, quiet=quiet)
     try:
         check_runnable(job)
     except Refused as e:
@@ -420,10 +468,17 @@ def run_many(job_ids, args, parallel=1) -> dict:
 # --- shared pool claims (shared/INTERFACES.md): PCn/units/claims.md, one line per claim: "- <unit>, <PC>, <time>"
 
 def _git(repo, *a, check=True):
-    r = subprocess.run(["git", *a], cwd=repo, capture_output=True, text=True, timeout=300)
-    if check and r.returncode != 0:
-        raise RuntimeError(f"git {' '.join(a)} failed: {r.stderr.strip()[:300]}")
-    return r
+    """Pool claims write to the ops repo (commit, pull, push), so they need a working git ($NS_GIT or the PATH):
+    reading .git can't replace that. Without one, stop with a clear message."""
+    for exe in git_executables():
+        try:
+            r = subprocess.run([exe, *a], cwd=repo, capture_output=True, text=True, timeout=300)
+        except OSError:
+            continue
+        if check and r.returncode != 0:
+            raise RuntimeError(f"git {' '.join(a)} failed: {r.stderr.strip()[:300]}")
+        return r
+    raise RuntimeError("pool claims need git: put git on the PATH or set NS_GIT to the full path of git.exe")
 
 
 def read_claims(ops) -> list:

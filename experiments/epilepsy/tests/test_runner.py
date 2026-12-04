@@ -472,8 +472,86 @@ def test_parallel_jobs_and_refusals(pkg, tmp_path):
     assert s.returncode == 0
     assert (tmp_path / "par" / ids[1] / "oof_predictions.csv").read_bytes() == \
         (tmp_path / "ser" / ids[1] / "oof_predictions.csv").read_bytes()
-    for bad in ("s1_eegnet_s1", "t4_eegnet_A_r0_f0_s0_scratch"):
-        assert R.run_one(bad, pkg, tmp_path / "x", "_runner_stub", quiet=True) == "refused"
+    assert R.run_one("t4_eegnet_A_r0_f0_s0_scratch", pkg, tmp_path / "x", "_runner_stub", quiet=True) == "refused"
+
+
+# ------------------------------------------------------------------ stage 1 through the runner (PC3/03, 3 Dec)
+
+S1_CFG = {"max_epochs": 1, "patience": 99, "batch": 16}
+
+
+def _s1_cfg(tmp_path):
+    return {**S1_CFG, "ms_cache": str(tmp_path / "ms_cache")}
+
+
+def test_stage1_job_runs_through_the_runner(pkg, tmp_path, monkeypatch):
+    monkeypatch.setenv("NS_CKPT", str(tmp_path / "ckpt"))   # never the PC's real checkpoint folder
+    res = tmp_path / "res"
+    dev = "cuda" if __import__("torch").cuda.is_available() else "cpu"
+    assert R.run_one("s1_eegnet_s0", str(pkg), str(res), device=dev, machine="PC3", cfg_overrides=_s1_cfg(tmp_path),
+                     quiet=True) == "done"
+    out = json.loads((res / "s1_eegnet_s0" / "results.json").read_text())
+    assert out["status"] == "done" and out["round"] == "s1" and out["machine"] == "PC3"
+    assert out["code"]["commit"] != "unknown"
+    assert (tmp_path / "ckpt" / "s1_eegnet_s0.pt").is_file()
+    assert not (res / "s1_eegnet_s0" / ".running").exists()
+    # finished: skipped, never overwritten
+    before = (res / "s1_eegnet_s0" / "results.json").read_bytes()
+    assert R.run_one("s1_eegnet_s0", str(pkg), str(res), device=dev, cfg_overrides=_s1_cfg(tmp_path),
+                     quiet=True) == "skipped"
+    assert (res / "s1_eegnet_s0" / "results.json").read_bytes() == before
+
+
+def test_stage1_job_held_by_another_machine_is_busy(pkg, tmp_path, monkeypatch):
+    monkeypatch.setenv("NS_CKPT", str(tmp_path / "ckpt"))
+    out = tmp_path / "res" / "s1_eegnet_s1"
+    out.mkdir(parents=True)
+    (out / ".running").write_text(json.dumps({"pid": 4242, "host": "PC1-elsewhere", "since": "2026-12-04T10:00:00"}))
+    assert R.run_one("s1_eegnet_s1", str(pkg), str(tmp_path / "res"), device="cpu",
+                     cfg_overrides=_s1_cfg(tmp_path), quiet=True) == "busy"
+    assert not (out / "results.json").exists() and (out / ".running").exists()
+
+
+def test_stage1_job_from_the_command_line(pkg, tmp_path):
+    r = cli(["--job", "s1_eegnet_s0", "--data", str(pkg), "--results", str(tmp_path / "cli"),
+             "--cfg", "max_epochs=1", "--cfg", "patience=99", "--cfg", "batch=16",
+             "--cfg", f"ms_cache={tmp_path / 'ms_cli'}"], tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert json.loads((tmp_path / "cli" / "s1_eegnet_s0" / "results.json").read_text())["status"] == "done"
+
+
+# ------------------------------------------------------------------ commit without git on the PATH (4 Dec)
+
+def test_code_commit_without_git_reads_dot_git(monkeypatch):
+    with_git = R.code_commit()
+    if with_git["source"] != "git":
+        pytest.skip("git is not available here to compare with")
+    monkeypatch.setenv("PATH", "")                     # git hidden from the PATH
+    monkeypatch.delenv("NS_GIT", raising=False)
+    no_git = R.code_commit()
+    assert no_git["commit"] == with_git["commit"] and no_git["commit"] != "unknown"
+    assert no_git["branch"] == with_git["branch"] and no_git["source"].startswith(".git")
+
+
+def test_read_git_head_loose_packed_and_detached(tmp_path):
+    g = tmp_path / "repo" / ".git"
+    (g / "refs" / "heads").mkdir(parents=True)
+    (g / "HEAD").write_text("ref: refs/heads/main\n")
+    (g / "refs" / "heads" / "main").write_text("a" * 40 + "\n")
+    assert R.read_git_head(tmp_path / "repo") == ("a" * 40, "main")
+    (g / "refs" / "heads" / "main").unlink()
+    (g / "packed-refs").write_text("# pack-refs with: peeled\n" + "b" * 40 + " refs/heads/main\n")
+    assert R.read_git_head(tmp_path / "repo") == ("b" * 40, "main")
+    (g / "HEAD").write_text("c" * 40 + "\n")
+    assert R.read_git_head(tmp_path / "repo") == ("c" * 40, None)
+    assert R.read_git_head(tmp_path / "nothing") == (None, None)
+
+
+def test_pool_claims_without_git_say_why(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("NS_GIT", raising=False)
+    with pytest.raises(RuntimeError, match="pool claims need git"):
+        R._git(tmp_path, "status")
 
 
 def test_pretrained_arm_needs_stage1_checkpoint(pkg, tmp_path, monkeypatch):
