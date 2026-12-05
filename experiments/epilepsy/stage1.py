@@ -22,9 +22,11 @@ Decisions followed (ops repo shared/DECISIONS.md, shared/INTERFACES.md):
     event metrics need a threshold and jump between epochs; AUC does not).
   - Network seed for stage 1 = 1000 x k (2 Dec). The model is saved as the state dict of build_model(name) (30 Nov),
     with the microstate maps inside for hybrid / seqcnn.
-  - Hybrid and sequence CNN: maps fitted on the TUSZ stage 1 TRAINING patients with the shared map function
-    (PC4's level0.microstate_lr.fit_fold_maps), from a seeded subset of each patient's windows, cached once in
-    NS_RESULTS/maps/maps_s1_tusz_train.npy so every model and seed uses the same maps.
+  - Hybrid and sequence CNN (5 Dec, preregistration amendment 1, PC1/14): the ONE study template, loaded with
+    study_template.load_template(sha256=TEMPLATE_SHA256); a missing file or another SHA-256 stops the job. Every
+    sample of the derived x_ms is backfitted against it inside the model (|r| traces for hybrid, argmax labels for
+    seqcnn; no smoothing). Stage 1 fits no maps and reads no map cache (the old maps_s1_tusz_train.npy is unused).
+    Every s1 checkpoint (info.maps) and results.json ("maps") records the template file and SHA-256.
   - The package's seizure/ files hold only the 1-40 Hz band. The 2-20 Hz band (x_ms) for hybrid / seqcnn and the maps
     is derived here from x with the package's own filter (MNE FIR 2-20 Hz, zero phase), applied to each continuous run of
     windows (start_s steps of 4 s), and cached once per patient as float16 .npy (NS_S1_MS_CACHE, default
@@ -71,9 +73,6 @@ SCORE_THR, SCORE_MIN_EVENT_S, SCORE_MERGE_GAP_S = 0.5, 8.0, 0.0
 # TUEG Y removal (2 Dec): mark p >= 0.3; seizure_cut adds 60 s either side
 DETECT_THR = 0.3
 MS_BAND = (2.0, 20.0)
-MAPS_FILE = "maps_s1_tusz_train.npy"
-MAX_MAP_PEAKS = 200_000          # 30 Nov: at most 200,000 GFP peaks, drawn equally per training patient
-PEAKS_PER_WINDOW = 50            # generous estimate of GFP peaks in a 4-s window at 128 Hz (for the window subset)
 
 DEFAULTS = {
     "data": None,                # package folder (default NS_DATA)
@@ -84,8 +83,8 @@ DEFAULTS = {
     "max_epochs": 40, "patience": 8, "min_delta": 1e-4,
     "weight_decay": 1e-3, "dropout": 0.5, "augment": True, "amp": False,
     "predict_batch": 512,
-    "maps": None,                # [4, 19] maps given by the caller (tests); None = fitted on TUSZ train (cached)
-    "map_seed": 0,
+    "maps": None,                # [4, 19] maps given by the caller (tests); None = the pinned study template
+    "map_seed": 0,               # unused since 5 Dec (no map fit); kept so older cfg files still load
     "ms_cache": None,            # derived x_ms cache folder (default NS_S1_MS_CACHE or <data>/../seizure_ms_cache)
     "read_mode": None,           # PatientSet read mode ("mmap" | "file"); None = NS_READ_MODE or mmap
     "validate": True,            # False only for the speed check: no dev scoring, no early stopping
@@ -294,30 +293,29 @@ def start_weights(model_name, model, net_seed_) -> dict:
             "net_seed": int(net_seed_)}
 
 
-def stage1_maps(train_set: SeizureSet, seed=0, cache_dir=None, fitter=None):
-    """[4, C] microstate maps of the TUSZ stage 1 training patients from the shared map function (PC4's
-    level0.microstate_lr.fit_fold_maps), fitted once and cached as <cache_dir>/maps_s1_tusz_train.npy.
-    Each patient gives the same number of windows (seeded), sized so the peaks stay under 200,000 in all."""
-    path = Path(cache_dir) / MAPS_FILE if cache_dir else None
-    if path is not None and path.is_file():
-        return np.load(path)
-    if fitter is None:
-        fitter = J._pc4_map_fitter()
-    k = max(1, MAX_MAP_PEAKS // (PEAKS_PER_WINDOW * max(len(train_set.pids), 1)))
-    rng = np.random.default_rng(seed)
-    pick = {p: np.sort(rng.permutation(train_set.n_windows(p))[:k]) for p in train_set.pids}
-    load = lambda pid: train_set.windows_at(pid, pick[pid], "x_ms")  # noqa: E731
-    try:
-        out = fitter(train_set, seed, load=load)
-    except TypeError:                     # a stand-in without the load argument
-        out = fitter(train_set, seed)
-    maps = np.asarray(out[0] if isinstance(out, tuple) else out, dtype=np.float32)
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.stem}.tmp{os.getpid()}.npy")
-        np.save(tmp, maps)
-        os.replace(tmp, path)
-    return maps
+def stage1_maps_with_record(train_set: SeizureSet | None = None, fitter=None):
+    """([4, C] float32 maps, record for the checkpoint and results.json) for hybrid / seqcnn stage 1.
+
+    5 Dec (preregistration amendment 1, PC1/14): the ONE study template, the same as every other map user, loaded with
+    study_template.load_template(sha256=TEMPLATE_SHA256). A missing file or one with another SHA-256 raises, so the
+    job stops. Nothing is fitted or cached. `fitter(train_set, seed)` is a stand-in for tests on a FAKE package only;
+    a real package refuses it (as jobs.fold_maps_with_record)."""
+    if fitter is not None:
+        if train_set is None or not J._is_fake(train_set.root):
+            raise ValueError("a map fitter stand-in is for fake packages only: stage 1 uses the study template")
+        out = fitter(train_set, 0)
+        maps = np.asarray(out[0] if isinstance(out, tuple) else out, dtype=np.float32)
+        return maps, {"source": "stand-in fitter (fake package, tests only)", "sha256": None}
+    from experiments.epilepsy import study_template as ST
+    path = ST.default_path()
+    maps = np.asarray(ST.load_template(path, sha256=ST.TEMPLATE_SHA256), dtype=np.float32)
+    return maps, {"source": "study template", "file": path.name, "sha256": ST.TEMPLATE_SHA256,
+                  "backfit": "every sample of x_ms (argmax |r|, no smoothing)"}
+
+
+def stage1_maps(train_set: SeizureSet | None = None, fitter=None) -> np.ndarray:
+    """The maps only (see stage1_maps_with_record): the pinned study template."""
+    return stage1_maps_with_record(train_set, fitter)[0]
 
 
 @dataclass
@@ -334,6 +332,7 @@ class Stage1Fit:
     minutes: float = 0.0
     counts: dict = field(default_factory=dict)
     start_weights: dict = field(default_factory=dict)
+    maps_record: dict | None = None
 
     @property
     def inputs(self):
@@ -347,7 +346,7 @@ class Stage1Fit:
                 "torch": torch.__version__, "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
                 "fm_pretrained": bool(self.cfg.get("fm_pretrained", True)) if self.name in FOUNDATION_MODELS else None,
-                "start_weights": self.start_weights}
+                "start_weights": self.start_weights, "maps": self.maps_record}
 
 
 # ----------------------------------------------------------------------------------------------- prediction
@@ -426,10 +425,13 @@ def fit_stage1(model_name, seed, cfg=None, progress=None, sets=None) -> Stage1Fi
     n_chans = int(np.shape(train.windows_at(train.pids[0], [0], "x"))[1])
     model = make_model(model_name, n_chans=n_chans, dropout=cfg["dropout"], fm_pretrained=cfg["fm_pretrained"])
     started_from = start_weights(model_name, model, ns)
-    maps = None
+    maps, maps_record = None, None
     if model_name in NEEDS_MAPS:
-        maps = np.asarray(cfg["maps"], dtype=np.float32) if cfg["maps"] is not None else \
-            stage1_maps(train, cfg["map_seed"], Path(os.environ.get("NS_RESULTS", ".")) / "maps")
+        if cfg["maps"] is not None:
+            maps = np.asarray(cfg["maps"], dtype=np.float32)
+            maps_record = {"source": "given by the caller (tests)", "sha256": None}
+        else:
+            maps, maps_record = stage1_maps_with_record(train)
         model.set_maps(maps)
     model.to(device)
     bands = model.inputs
@@ -522,7 +524,7 @@ def fit_stage1(model_name, seed, cfg=None, progress=None, sets=None) -> Stage1Fi
         counts["dev"] = {"patients": len(dev.pids)}
     return Stage1Fit(model_name, model, maps, cfg, int(seed), ns, st["history"], st["best_epoch"],
                      st["best_auc"] if cfg["validate"] else float("nan"), (time.time() - t0) / 60, counts,
-                     start_weights=started_from)
+                     start_weights=started_from, maps_record=maps_record)
 
 
 # ----------------------------------------------------------------------------------------------- checkpoints
@@ -608,15 +610,10 @@ def run_s1_job(job_id, data=None, results=None, device=None, machine=None, cfg_o
             (f"; without a seizure/ file: {missing}" if any(missing.values()) else ""))
         if job.seed == 0 and not score_eval:
             log("TUSZ eval was already scored for this model's seed 0: not scored again")
-        prev = os.environ.get("NS_RESULTS")
-        os.environ["NS_RESULTS"] = str(results)         # maps cache: NS_RESULTS/maps
-        try:
-            fit = fit_stage1(job.model, job.seed, cfg, progress, sets={"train": sets["train"], "dev": sets["dev"]})
-        finally:
-            if prev is None:
-                os.environ.pop("NS_RESULTS", None)
-            else:
-                os.environ["NS_RESULTS"] = prev
+        if job.model in NEEDS_MAPS and cfg["maps"] is None:
+            _, rec = stage1_maps_with_record(sets["train"])   # stops here, before training, if the template is wrong
+            log(f"maps: study template {rec['file']} (SHA-256 {rec['sha256'][:12]}), every x_ms sample backfitted")
+        fit = fit_stage1(job.model, job.seed, cfg, progress, sets={"train": sets["train"], "dev": sets["dev"]})
         log(f"fit finished in {fit.minutes:.1f} min ({len(fit.history)} epochs)")
         ckpt = save_checkpoint(fit, ckpt_dir / f"{job.id}.pt")
         log(f"checkpoint written: {ckpt.name}")
@@ -635,7 +632,7 @@ def run_s1_job(job_id, data=None, results=None, device=None, machine=None, cfg_o
                "fit": fit.info(), "start_weights": fit.start_weights, "history": fit.history, "counts": fit.counts,
                "scores": scores,
                "eval_scored": score_eval, "checkpoint": {"file": ckpt.name, "sha256": J.sha256(ckpt)},
-               "maps": None if fit.maps is None else {"file": MAPS_FILE, "shape": list(np.shape(fit.maps))},
+               "maps": None if fit.maps is None else {**fit.maps_record, "shape": list(np.shape(fit.maps))},
                "code": R.code_commit(), "machine": machine or socket.gethostname(),
                "environment": R.environment(), "split_lock_sha256": lock,
                "read_mode": sets["train"].read_mode, "started": started, "finished": R.now(),

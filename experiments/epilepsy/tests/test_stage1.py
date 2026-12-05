@@ -18,6 +18,7 @@ from experiments.epilepsy import train as T
 from experiments.epilepsy.fake_data import write_package
 from experiments.epilepsy.models import build_model
 
+from _planted_template import plant
 from _train_fakes import Crash, MemoryProgress, fold_sets
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -153,22 +154,62 @@ def test_maps_inside_checkpoint(sets, tmp_path, name):
     assert torch.equal(m.maps, torch.ones(4, 19))
     model, _ = S.load_stage1(ck)                    # the detector gets the stage 1 maps back
     assert np.allclose(model.maps.numpy(), MAPS)
+    assert fit.maps_record == {"source": "given by the caller (tests)", "sha256": None}
 
 
-def test_maps_from_the_shared_function(sets, tmp_path):
-    pytest.importorskip("pycrostates")
-    calls = {}
+@pytest.mark.parametrize("name", ["hybrid", "seqcnn"])
+def test_stage1_maps_are_the_study_template(sets, tmp_path, monkeypatch, name):
+    """PC1/14: stage 1 uses the pinned study template (no fit, no cache) and records its SHA-256 in the checkpoint."""
+    planted, sha = plant(tmp_path / "tpl", monkeypatch)
+    monkeypatch.setenv("NS_RESULTS", str(tmp_path / "results"))
+    maps, rec = S.stage1_maps_with_record(sets["train"])
+    assert np.allclose(maps, planted) and maps.dtype == np.float32
+    assert rec["source"] == "study template" and rec["sha256"] == sha and rec["file"] == "study_template.json"
+    assert np.array_equal(S.stage1_maps(sets["train"]), maps)
+    fit = S.fit_stage1(name, 0, _cfg(max_epochs=1), sets=sets)          # no cfg maps: the template
+    assert np.allclose(fit.model.maps.cpu().numpy(), planted)
+    ck = S.save_checkpoint(fit, tmp_path / f"s1_{name}_s0.pt")
+    raw = torch.load(ck, weights_only=True)
+    assert np.allclose(raw["maps"].numpy(), planted) and raw["info"]["maps"]["sha256"] == sha
+    model, info = S.load_stage1(ck)
+    assert np.allclose(model.maps.numpy(), planted) and info["maps"]["source"] == "study template"
+    assert not (tmp_path / "results" / "maps").exists()                 # nothing fitted or cached
 
-    def spy(train_set, seed, load=None):
-        from experiments.epilepsy.level0.microstate_lr import fit_fold_maps
-        calls["pids"] = list(train_set.pids)
-        calls["n"] = len(load(train_set.pids[0]))
-        return fit_fold_maps(train_set, seed, load=load)
 
-    maps = S.stage1_maps(sets["train"], 0, tmp_path, fitter=spy)
-    assert maps.shape == (4, 19) and calls["pids"] == sets["train"].pids      # TUSZ train patients only
-    assert (tmp_path / S.MAPS_FILE).is_file()
-    assert np.array_equal(S.stage1_maps(sets["train"], 0, tmp_path, fitter=None), maps)   # cached, not refitted
+def test_stage1_wrong_or_missing_template_stops(sets, tmp_path, monkeypatch):
+    plant(tmp_path / "tpl", monkeypatch, pin=False)                     # a file whose SHA-256 is not the pinned one
+    with pytest.raises(Exception, match="(?i)sha"):
+        S.stage1_maps(sets["train"])
+    with pytest.raises(Exception, match="(?i)sha"):
+        S.fit_stage1("hybrid", 0, _cfg(max_epochs=1), sets=sets)
+    monkeypatch.setenv("NS_STUDY_TEMPLATE", str(tmp_path / "nowhere" / "study_template.json"))
+    with pytest.raises(Exception):
+        S.stage1_maps(sets["train"])
+
+
+def test_stage1_map_stand_in_only_on_a_fake_package(sets, tmp_path):
+    stand_in = lambda s, seed: MAPS                                     # noqa: E731
+    maps, rec = S.stage1_maps_with_record(sets["train"], fitter=stand_in)
+    assert np.array_equal(maps, MAPS) and rec["sha256"] is None
+    real = type("RealSet", (), {"root": tmp_path})()                    # no PACKAGE_INFO "fake": a real package
+    with pytest.raises(ValueError, match="fake packages only"):
+        S.stage1_maps_with_record(real, fitter=stand_in)
+
+
+def test_hybrid_job_records_the_template(pkg, tmp_path, monkeypatch):
+    _, sha = plant(tmp_path / "tpl", monkeypatch)
+    res, ck = tmp_path / "results", tmp_path / "ckpt"
+    over = {"max_epochs": 1, "batch": 16, "ms_cache": str(tmp_path / "ms")}
+    assert S.run_s1_job("s1_hybrid_s1", pkg, res, DEVICE, "PCtest", over, quiet=True, ckpt_dir=ck) == "done"
+    r = json.loads((res / "s1_hybrid_s1" / "results.json").read_text())
+    assert r["maps"]["source"] == "study template" and r["maps"]["sha256"] == sha and r["maps"]["shape"] == [4, 19]
+    assert r["fit"]["maps"]["sha256"] == sha
+    assert torch.load(ck / "s1_hybrid_s1.pt", weights_only=True)["info"]["maps"]["sha256"] == sha
+    assert "study template" in (res / "s1_hybrid_s1" / "log.txt").read_text()
+    # a wrong template stops the job before training: no checkpoint
+    plant(tmp_path / "tpl2", monkeypatch, seed=1, pin=False)          # other maps, so another SHA-256
+    assert S.run_s1_job("s1_seqcnn_s1", pkg, res, DEVICE, "PCtest", over, quiet=True, ckpt_dir=ck) == "failed"
+    assert not (ck / "s1_seqcnn_s1.pt").exists()
 
 
 def test_resume_matches_uninterrupted(sets):
