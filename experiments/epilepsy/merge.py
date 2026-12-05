@@ -8,7 +8,9 @@ fold_metrics.csv is not needed: every metric is recomputed the same way for ever
 PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.md / merge_report.json:
 
     missing        a job of jobs.csv has no finished folder
-    duplicate      a job is present twice (two folders, or an original and its _rerun<k>)
+    duplicate      the same job ID is present twice (two folders with one name, e.g. in two results folders)
+    (not a problem) an original or earlier _rerun<k> next to a later _rerun<k>: the latest run is used and the
+                   earlier ones are listed under "superseded" in the report (DECISIONS 5 Dec; PC4/05)
     unexpected     a finished job that jobs.csv does not list
     lock           split-lock hash differs from the other jobs (or is not recorded)
     machine        the versions of one unit (fold x repeat x seed, rule 11) come from more than one machine
@@ -104,6 +106,7 @@ class Merge:
     final: bool = False
     fusion: dict = field(default_factory=dict)          # fusion id -> Entry
     fusion_status: list = field(default_factory=list)
+    superseded: list = field(default_factory=list)      # {"job", "used", "superseded"}: earlier runs not used
 
     @property
     def fake(self) -> bool:
@@ -190,10 +193,13 @@ def merge(folders, jobs_csv, final=False) -> Merge:
             continue
         seen.setdefault(_base(job), []).append((job, folder))
     for base, found in sorted(seen.items()):
-        if len(found) > 1:
+        ids = [j.id for j, _ in found]
+        if len(set(ids)) < len(ids):
             m.problem("duplicate", base, f"present {len(found)} times: " + "; ".join(str(f) for _, f in found))
-        # keep the latest rerun (an original is only rerun when it failed); the duplicate stays a reported problem
+        # the latest run of each job is used (DECISIONS 5 Dec); earlier runs are listed, not merged
         job, folder = max(found, key=lambda jf: (int(jf[0].rerun[5:]) if jf[0].rerun else 0, str(jf[1])))
+        for old in sorted({i for i in ids if i != job.id}):
+            m.superseded.append({"job": base, "used": job.id, "superseded": old})
         if job.round == "s1":
             continue                                   # stage 1 checkpoints are not merged
         res = json.loads((folder / "results.json").read_text(encoding="utf-8"))
@@ -578,7 +584,8 @@ def write_report(m: Merge, out_dir) -> Path:
     comp = completeness(m)
     rep = {"fake": m.fake, "final": m.final, "completeness": comp,
            "problems": [p.as_dict() for p in m.problems],
-           "problem_counts": pd.Series([p.check for p in m.problems], dtype=str).value_counts().to_dict()}
+           "problem_counts": pd.Series([p.check for p in m.problems], dtype=str).value_counts().to_dict(),
+           "superseded": m.superseded}
     (out / "merge_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     lines = ["# Merge report" + (" (FAKE DATA)" if m.fake else ""), "",
              f"Jobs finished: {comp['finished']} / {comp['expected']}", ""]
@@ -587,6 +594,10 @@ def write_report(m: Merge, out_dir) -> Path:
               f"## Problems ({len(m.problems)})", ""]
     lines += ["| check | what | detail |", "|---|---|---|"] if m.problems else ["None."]
     lines += [f"| {p.check} | {p.what} | {p.detail} |" for p in m.problems]
+    if m.superseded:
+        lines += ["", f"## Superseded by a later rerun ({len(m.superseded)}, not used)", "",
+                  "| job | used | superseded |", "|---|---|---|"]
+        lines += [f"| {s['job']} | {s['used']} | {s['superseded']} |" for s in m.superseded]
     (out / "merge_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out / "merge_report.md"
 

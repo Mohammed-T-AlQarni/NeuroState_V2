@@ -107,11 +107,45 @@ def test_duplicate(world, copy):
     assert [p.what for p in m.problems if p.check == "duplicate"] == [jid]
 
 
-def test_rerun_next_to_original_is_a_duplicate(world, copy):
+def test_rerun_supersedes_original_at_one_commit(world, copy, tmp_path):
+    """PC4/05 (DECISIONS 5 Dec): an original at an older commit next to its _rerun1 is not a problem; the merge
+    uses the rerun, so the unit has one commit, and lists the original as superseded."""
+    jid = "l0_microstates_lr_A_r0_f0"
+    shutil.copytree(copy["PC4"] / jid, copy["PC4"] / (jid + "_rerun1"))
+    _edit(copy["PC4"] / jid / "results.json", lambda r: r.update(code={"commit": "0ld" * 13 + "0"}))
+    m = _merge(world, copy)
+    assert m.problems == [], [p.as_dict() for p in m.problems]
+    assert m.entries[jid].id == jid + "_rerun1" and m.entries[jid].commits == (COMMIT,)
+    assert m.superseded == [{"job": jid, "used": jid + "_rerun1", "superseded": jid}]
+    rep = MG.write_report(m, tmp_path / "rep").read_text(encoding="utf-8")
+    assert "Problems (0)" in rep and f"| {jid} | {jid}_rerun1 | {jid} |" in rep
+    assert json.loads((tmp_path / "rep" / "merge_report.json").read_text())["superseded"] == m.superseded
+
+
+def test_latest_of_several_reruns_is_used(world, copy):
+    jid = "scr_eegnet_A_r0_f0_s0_scratch"
+    for k in (2, 1):
+        shutil.copytree(copy["PCa"] / jid, copy["PCa"] / f"{jid}_rerun{k}")
+    m = _merge(world, copy)
+    assert m.problems == [] and m.entries[jid].id == jid + "_rerun2"
+    assert [s["superseded"] for s in m.superseded] == [jid, jid + "_rerun1"]
+
+
+def test_earlier_run_with_other_commit_still_flagged_if_used(world, copy):
+    """Without a rerun the old commit is used and the unit check still fires (rule 11 unchanged)."""
+    jid = "l0_microstates_lr_A_r0_f0"
+    _edit(copy["PC4"] / jid / "results.json", lambda r: r.update(code={"commit": "0ld" * 13 + "0"}))
+    m = _merge(world, copy)
+    assert [p.what for p in m.problems if p.check == "commit"] == ["l0_r0_f0"] and m.superseded == []
+
+
+def test_same_rerun_id_twice_is_a_duplicate(world, copy):
     jid = "scr_eegnet_A_r0_f0_s0_scratch"
     shutil.copytree(copy["PCa"] / jid, copy["PCa"] / (jid + "_rerun1"))
+    shutil.copytree(copy["PCa"] / jid, copy["PCb"] / (jid + "_rerun1"))
     m = _merge(world, copy)
-    assert "duplicate" in _checks(m) and m.entries[jid].id == jid + "_rerun1"
+    assert [p.what for p in m.problems if p.check == "duplicate"] == [jid]
+    assert m.entries[jid].id == jid + "_rerun1"
 
 
 def test_lock_mismatch(world, copy):
