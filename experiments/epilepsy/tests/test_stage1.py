@@ -366,6 +366,20 @@ def test_non_stage1_job_refused(pkg, tmp_path):
 
 # ------------------------------------------------------------------------------------------ detector
 
+def test_detect_recording_amended_rule(tmp_path, monkeypatch):
+    """Amendment 2: detect_recording skips the first 60 s, smooths over 3 windows and keeps events >= 8 s."""
+    st = np.arange(0, 400, 4.0)
+    x = np.zeros((len(st), 19, 512), np.float16)
+    monkeypatch.setattr(S, "recording_windows", lambda path, max_seconds=None: (x, x, st))
+    probs = np.zeros(len(st))
+    probs[5:8] = 0.95                                              # 20-32 s: inside the skipped first minute
+    probs[50:53] = 0.95                                            # 200-212 s
+    probs[80] = 0.95                                               # one window: smoothed below 0.5
+    monkeypatch.setattr(S, "predict_windows", lambda model, a, b, batch=512: probs[-len(a):])
+    ivs, info = S.detect_recording(None, "rec.edf", thr=0.5)
+    assert ivs == [(200.0, 212.0)] and info["windows"] == len(st) - 15
+
+
 def test_marked_intervals_and_seizure_cut_margin(tmp_path):
     p = np.array([.1, .35, .5, .2, .31, .1, .9])
     st = np.array([0, 4, 8, 12, 16, 24, 28], float)        # a gap between 16-20 and 24

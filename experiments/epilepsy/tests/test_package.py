@@ -211,6 +211,70 @@ def test_reuse_tables(tmp_path):
         PK.run_reuse(out, tmp_path / "work", st, workers=1, locked=locked, recs=recs)
 
 
+def _tables_only(full, out):
+    (out / "splits").mkdir(parents=True)
+    for rel in ("labels.csv", "meta.csv"):
+        (out / rel).write_bytes((full / rel).read_bytes())
+    for p in (full / "splits").glob("*"):
+        (out / "splits" / p.name).write_bytes(p.read_bytes())
+
+
+def test_detector_patch_one_group(tmp_path):
+    """PC1/15: rebuild one group with a detector (seizure_fn), make the patch, apply it to a copy, verify."""
+    import shutil
+    cohort, recs = _small_cohort(tmp_path / "raw")
+    full = tmp_path / "full"
+    st = P.Settings(minutes=1, missing="drop")
+    PK.run(tmp_path, full, tmp_path / "work", st, workers=1, cohort=cohort, recs=recs, read_headers=True)
+    m = pd.read_csv(full / "meta.csv")
+    m["n_windows"], m["minutes"] = None, None                        # as the locked meta.csv
+    m.to_csv(full / "meta.csv", index=False)
+    locked = _lock(full)
+    PK.write_manifest(full)
+    assert PK.verify(full) == []
+    stage = tmp_path / "stage"
+    _tables_only(full, stage)
+    calls = []
+
+    def stub(w, w_ms, start, flat):                                  # patients in order: 1st all, 2nd late, others none
+        calls.append((len(w), float(np.min(start))))
+        return [[(60.0, 148.0)], [(136.0, 144.0)]][len(calls) - 1] if len(calls) <= 2 else []
+
+    info = PK.run_reuse(stage, tmp_path / "work", st, groups=["tuep_epi"], workers=4, locked=locked, recs=recs,
+                        seizure_fn=stub, extra_info={"detector": {"thr": 0.5}})
+    assert len(calls) == 5 and info["workers"] == 1 and info["detector"] == {"thr": 0.5}
+    g = info["stats"]["windows"]["tuep_epi"]
+    assert g["detector_recordings"] == 5 and g["detector_events"] == 2 and g["windows_seizure"] > 0
+    pids = sorted(cohort.pid[cohort.group == "tuep_epi"])
+    assert not (stage / "windows19" / "tuep_epi" / f"{pids[0]}.npz").exists()      # no clean window left
+    s1 = np.load(stage / "windows19" / "tuep_epi" / f"{pids[1]}.npz")["start_s"]
+    assert s1.max() < 76 and len(s1) == 4                                           # cut 76 s onwards (+/- 60 s)
+    patch = tmp_path / "patch"
+    res = PK.make_patch(full, stage, patch, "tuep_epi", info={"detector": {"thr": 0.5}})
+    assert res["files_deleted"] == 2 and res["files_replaced"] == 8 and res["files_added"] == 0
+    assert (patch / PK.PATCH_DELETED).read_text().splitlines() == [f"windows10/tuep_epi/{pids[0]}.npz",
+                                                                     f"windows19/tuep_epi/{pids[0]}.npz"]
+    assert not (patch / "windows19" / "tusz_y").exists() and not (patch / "labels.csv").exists()
+    with pytest.raises(SystemExit):
+        PK.make_patch(full, stage, patch, "tuep_epi")                               # not empty
+    applied, backup = tmp_path / "applied", tmp_path / "backup"
+    shutil.copytree(full, applied)
+    assert PK.apply_patch(applied, patch, backup) == []
+    assert not (applied / "windows19" / "tuep_epi" / f"{pids[0]}.npz").exists()
+    assert (backup / "windows19" / "tuep_epi" / f"{pids[0]}.npz").is_file()
+    for p in (full / "windows19").rglob("*.npz"):                                   # other groups unchanged
+        if "tuep_epi" not in p.parts:
+            assert p.read_bytes() == (applied / p.relative_to(full)).read_bytes()
+    for rel in ("labels.csv", "meta.csv", "splits/LOCK.sha256"):
+        assert (applied / rel).read_bytes() == (full / rel).read_bytes()
+    so, sn = pd.read_csv(full / "side_variables.csv"), pd.read_csv(applied / "side_variables.csv")
+    other = lambda d: d[~d.pid.isin(pids)].sort_values("pid").reset_index(drop=True)   # noqa: E731
+    assert len(so) == len(sn) and other(so).equals(other(sn)) and set(sn.pid) >= set(pids)
+    pinfo = json.loads((applied / "PACKAGE_INFO.json").read_text())
+    assert pinfo["patches"][0]["group"] == "tuep_epi" and pinfo["patches"][0]["detector"] == {"thr": 0.5}
+    assert pinfo["stats"]["windows"]["tuep_epi"]["detector_events"] == 2
+
+
 def test_reuse_tables_refuses_changed_tables(tmp_path):
     out = tmp_path / "data"
     (out / "splits").mkdir(parents=True)

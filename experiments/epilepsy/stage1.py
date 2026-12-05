@@ -5,7 +5,7 @@
     model, info = load_stage1(path)                       # the whole stage 1 network (head and maps included)
     m = score_split(model, seizure_set)                   # any-overlap event scoring (PC3's scoring.py) + window AUC
     run_s1_job("s1_eegnet_s0")                            # one stage 1 job: fit, checkpoint, dev (and seed-0 eval) scores
-    detect_to_csv(ckpt, edf_paths, out_csv)               # TUEG Y: path,start_s,stop_s for seizure_cut.py --intervals
+    detect_to_csv(ckpt, edf_paths, out_csv, thr)          # TUEG Y: path,start_s,stop_s for seizure_cut.py --intervals
 
 Decisions followed (ops repo shared/DECISIONS.md, shared/INTERFACES.md):
   - Data: seizure/<pid>.npz of the package (x float16 [n, 19, 512] 1-40 Hz, y int8, start_s), patients from the locked
@@ -34,9 +34,10 @@ Decisions followed (ops repo shared/DECISIONS.md, shared/INTERFACES.md):
   - Scoring (29 Nov / 2 Dec): PC3's scoring.seizure_event_metrics, threshold 0.5, minimum event 8 s, no merging,
     any-overlap, per patient and summed. TUSZ eval is scored ONCE, only for seed 0 of each model; seeds 1-4 on TUSZ dev
     only. Nothing metric-like is printed (rule 14a); scores go to results.json and s1_metrics.csv (aggregate only).
-  - Detector for TUEG Y seizure removal (2 Dec): windows with probability >= 0.3 are marked; consecutive marked windows
-    become one interval. seizure_cut.py then widens every interval by its MARGIN_S = 60 s on both sides, so the
-    removed span is the marked windows plus 60 s either side (the 60 s are not added twice).
+  - Detector for TUEG Y seizure removal: amendment 2 (5 Dec) replaces the 2 Dec rule (raw p >= 0.3). Probabilities
+    are smoothed by the mean of 3 consecutive windows; events = smoothed p >= thr, at least 8 s; thr = the lowest grid
+    value (0.30-0.95, step 0.05) with TUSZ dev false alarms <= 24 / 24 h (seizure_cut.py holds the rule). Every
+    event is cut +/- MARGIN_S = 60 s by seizure_cut.window_mask (the 60 s are not added twice).
 """
 from __future__ import annotations
 
@@ -70,7 +71,8 @@ SEED_STEP = 1000                 # stage 1 network seed = 1000 x k (2 Dec)
 WIN_S = 4.0
 # event scoring (29 Nov / 2 Dec, PC3 checkpoint 01)
 SCORE_THR, SCORE_MIN_EVENT_S, SCORE_MERGE_GAP_S = 0.5, 8.0, 0.0
-# TUEG Y removal (2 Dec): mark p >= 0.3; seizure_cut adds 60 s either side
+# TUEG Y removal, 2 Dec rule (raw p >= 0.3), superseded by amendment 2 (seizure_cut.THR_GRID / choose_threshold);
+# kept only for marked_intervals
 DETECT_THR = 0.3
 MS_BAND = (2.0, 20.0)
 
@@ -692,21 +694,23 @@ def predict_windows(model, x, x_ms=None, batch=512) -> np.ndarray:
     return np.concatenate(out) if out else np.zeros(0)
 
 
-def detect_recording(model, edf_path, thr=DETECT_THR, batch=512, max_seconds=None):
-    """(intervals [(start, stop)], stats) for one raw recording."""
+def detect_recording(model, edf_path, thr, batch=512, max_seconds=None):
+    """(intervals [(start, stop)], stats) for one raw recording, by the amendment 2 rule (seizure_cut.Detector:
+    windows after the 60 s skip, 3-window mean, events >= 8 s at thr)."""
+    from experiments.epilepsy import seizure_cut as SC
     x, x_ms, start = recording_windows(edf_path, max_seconds)
-    p = predict_windows(model, x, x_ms, batch)
-    ivs = marked_intervals(p, start, thr)
-    return ivs, {"windows": int(len(p)), "marked_windows": int((p >= thr).sum()), "intervals": len(ivs)}
+    det = SC.Detector(lambda a, b: predict_windows(model, a, b, batch), thr)
+    ivs = det(x, x_ms, start, np.zeros(len(start), bool))
+    return ivs, {"windows": det.stats["windows"], "intervals": len(ivs)}
 
 
-def detect_to_csv(ckpt, edf_paths, out_csv, thr=DETECT_THR, device=None, batch=512, max_seconds=None) -> dict:
+def detect_to_csv(ckpt, edf_paths, out_csv, thr, device=None, batch=512, max_seconds=None) -> dict:
     """Run a stage 1 model over raw recordings and write CSV path,start_s,stop_s (the paths as given, as in
     recordings.csv) for seizure_cut.py --intervals. Returns aggregate counts only (the CSV holds patient paths:
     keep it in the workspace, never in git)."""
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     model, info = load_stage1(ckpt, device)
-    agg = {"recordings": 0, "skipped": 0, "windows": 0, "marked_windows": 0, "intervals": 0,
+    agg = {"recordings": 0, "skipped": 0, "windows": 0, "intervals": 0,
            "recordings_with_marks": 0, "thr": thr, "model": info["model"], "seed": info.get("seed")}
     out_csv = Path(out_csv)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -722,7 +726,6 @@ def detect_to_csv(ckpt, edf_paths, out_csv, thr=DETECT_THR, device=None, batch=5
                 continue
             agg["recordings"] += 1
             agg["windows"] += st["windows"]
-            agg["marked_windows"] += st["marked_windows"]
             agg["intervals"] += st["intervals"]
             agg["recordings_with_marks"] += int(st["intervals"] > 0)
             for a, b in ivs:
@@ -772,7 +775,8 @@ def main(argv=None):
     ap.add_argument("--recordings", help="--detect: recordings.csv (columns pid, group, role, path, ...)")
     ap.add_argument("--group", default="tueg_y", help="--detect: group in recordings.csv")
     ap.add_argument("--out", help="--detect: output CSV path,start_s,stop_s (workspace only, never in git)")
-    ap.add_argument("--thr", type=float, default=DETECT_THR)
+    ap.add_argument("--thr", type=float, default=None,
+                    help="--detect: the threshold chosen on TUSZ dev (amendment 2); required")
     ap.add_argument("--cfg", action="append", help="--job: key=value override of the stage 1 settings (recorded)")
     ap.add_argument("--quiet", action="store_true")
     a = ap.parse_args(argv)
@@ -784,8 +788,8 @@ def main(argv=None):
     if a.speed:
         print(json.dumps(speed_check(a.speed, a.data, a.epochs, a.device, read_mode=a.read_mode), indent=2))
         return 0
-    if not (a.recordings and a.out):
-        ap.error("--detect needs --recordings and --out")
+    if not (a.recordings and a.out and a.thr is not None):
+        ap.error("--detect needs --recordings, --out and --thr (chosen on TUSZ dev, amendment 2)")
     with open(a.recordings, newline="", encoding="utf-8") as fh:
         paths = [r["path"] for r in csv.DictReader(fh)
                  if r.get("group") == a.group and r.get("role", "diag") == "diag" and r["path"].lower().endswith(".edf")]

@@ -326,12 +326,18 @@ def _new_stats():
                 samples_clean=0, samples_clipped=0)
 
 
-def process_patient(recordings, settings: Settings, kind="edf", loader=None, keep_arrays=True) -> PatientResult:
+def process_patient(recordings, settings: Settings, kind="edf", loader=None, keep_arrays=True,
+                    seizure_fn=None) -> PatientResult:
     """recordings: list of dicts {path, seizures: [(start_s, stop_s), ...]} in session order.
     kind: "edf" (TUH, 19 channels + 10-channel copy) or "emotiv" (external, 10 channels only).
     keep_arrays=False only counts (minutes_report.py): no windows are kept in memory, the stats are the same.
-    samples_clean / samples_clipped: samples (1-40 Hz band) of the clean windows, and how many were clipped."""
+    samples_clean / samples_clipped: samples (1-40 Hz band) of the clean windows, and how many were clipped.
+    seizure_fn (TUEG Y, amendment 2): called for every recording that is read, as seizure_fn(w, w_ms, start_s, flat)
+    with the recording's windows before the cap; the intervals it returns are cut +/- seizure_margin_s exactly like
+    the recording's timed seizures (seizure_cut.Detector)."""
     st = _new_stats()
+    if seizure_fn is not None:
+        st.update(detector_recordings=0, detector_events=0)
     need = settings.n_windows                      # None = no cap
     max_s = settings.max_load_min * 60 if settings.max_load_min else None
     parts, sf0, have = [], None, 0
@@ -362,11 +368,18 @@ def process_patient(recordings, settings: Settings, kind="edf", loader=None, kee
         w, w_ms = to_windows(x), to_windows(x_ms)
         start = np.arange(len(w), dtype=np.float32) * WIN_S
         late = start >= settings.skip_start_s          # the first minute is never used (29 Nov)
-        flat = (flat[: len(w)] | flat_pieces(w, settings.flat_uv)) & late   # on the unclipped signal
+        flat_any = flat[: len(w)] | flat_pieces(w, settings.flat_uv)        # on the unclipped signal
+        flat = flat_any & late
         amp = amplitude_ok(w, settings.ptp_uv)
         ok = late & amp & ~flat
         pho = seizure_cut.window_mask(start, photic, settings.photic_margin_s, WIN_S)
-        seiz = seizure_cut.window_mask(start, rec.get("seizures") or [], settings.seizure_margin_s, WIN_S)
+        seizures = list(rec.get("seizures") or [])
+        if seizure_fn is not None and kind == "edf":
+            found = list(seizure_fn(w, w_ms, start, flat_any))
+            st["detector_recordings"] += 1
+            st["detector_events"] += len(found)
+            seizures = seizure_cut.merge(seizures + found)
+        seiz = seizure_cut.window_mask(start, seizures, settings.seizure_margin_s, WIN_S)
         st["windows_seen"] += len(w)
         st["windows_start_skip"] += int((~late).sum())
         st["windows_flat"] += int(flat.sum())

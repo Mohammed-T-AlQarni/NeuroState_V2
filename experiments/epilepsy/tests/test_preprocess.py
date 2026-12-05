@@ -277,6 +277,88 @@ def test_seizure_cut_before_minute_cap(tmp_path):
     assert res.stats["windows_seizure"] == 33                    # windows starting 40 ... 168
 
 
+def test_smooth_probs_runs_and_edges():
+    st = np.array([60, 64, 68, 72, 80, 84, 0, 4], float)            # a gap after 72; a new recording at 0
+    p = np.array([0, 3, 0, 3, 1, 2, 5, 7], float)
+    s = SC.smooth_probs(p, st)
+    assert np.allclose(s, [1.5, 1.0, 2.0, 1.5, 1.5, 1.5, 6.0, 6.0])
+    assert np.array_equal(SC.smooth_probs(p, st, n=1), p)
+    with pytest.raises(ValueError):
+        SC.smooth_probs(p, st, n=2)
+
+
+def test_detected_intervals_smoothing_and_min_event():
+    st = np.arange(60, 160, 4.0)
+    p = np.zeros(len(st))
+    p[5] = 0.99                                                    # one window at 80 s: 0.33 at 76, 80 and 84 s
+    assert SC.detected_intervals(p, st, thr=0.30) == [(76.0, 88.0)]
+    assert SC.detected_intervals(p, st, thr=0.35) == []
+    p2 = np.zeros(len(st))
+    p2[5:7] = 0.6                                                  # 2 windows: 0.2 / 0.4 / 0.4 / 0.2
+    assert SC.detected_intervals(p2, st, thr=0.3) == [(80.0, 88.0)]                 # 8 s: kept
+    assert SC.detected_intervals(p2, st, thr=0.3, min_dur_s=12.0) == []
+    p[12:15] = 0.9                                                 # 3 windows high: a 12-20 s event
+    ivs = SC.detected_intervals(p, st, thr=0.5)
+    assert ivs == [(108.0, 120.0)]
+
+
+def test_threshold_table_and_choice():
+    st = np.arange(0, 3600 * 24, 4.0)                              # one day of windows, one recording
+    y = np.zeros(len(st), int)
+    y[1000:1010] = 1                                               # one seizure
+    p = np.zeros(len(st))
+    p[1000:1010] = 0.9
+    for k in range(30):                                            # 30 false alarms of 5 windows at 0.4 and 0.6
+        p[5000 + 500 * k:5005 + 500 * k] = 0.4 if k < 20 else 0.6
+    rows = SC.threshold_table([(y, p, st)], grid=(0.3, 0.5, 0.7))
+    by = {r["thr"]: r for r in rows}
+    assert by[0.3]["false_alarms"] == 30 and by[0.5]["false_alarms"] == 10 and by[0.7]["false_alarms"] == 0
+    assert all(r["detected"] == 1 and r["event_sensitivity"] == 1.0 for r in rows)
+    assert by[0.5]["fa_per_24h"] == pytest.approx(10 / ((len(st) - 10) * 4 / 3600) * 24)
+    assert SC.choose_threshold(rows, max_fa=24) == 0.5
+    assert SC.choose_threshold(rows, max_fa=5) == 0.7
+    assert SC.choose_threshold([dict(thr=0.3, fa_per_24h=99.0)]) is None
+    assert SC.THR_GRID[0] == 0.30 and SC.THR_GRID[-1] == 0.95 and len(SC.THR_GRID) == 14
+
+
+def test_detector_cut_before_minute_cap(tmp_path):
+    """Amendment 2: the detector sees the windows after the 60 s skip (no flat ones), clipped; its events are cut
+    +/- 60 s like timed seizures, before the cap, so the patient keeps M minutes."""
+    edf = write_tuh_edf(tmp_path / edf_name(fake_pid(30)), seconds=900, spike_at=(300.0, 3), spike_uv=2400)
+    seen = {}
+
+    def predict(x, x_ms):
+        seen["n"], seen["max"] = len(x), float(np.abs(x).max())
+        return np.zeros(len(x))
+
+    starts = {}
+
+    def predict_event(x, x_ms):
+        p = np.zeros(len(x))
+        p[(starts["s"] >= 400) & (starts["s"] < 412)] = 0.9        # 3 windows: 400-412 s
+        return p
+
+    det0 = SC.Detector(predict, thr=0.5)
+    st = P.Settings(minutes=5, missing="drop")                     # default 60 s skip
+    r0 = P.process_patient([{"path": str(edf)}], st, seizure_fn=det0)
+    assert seen["n"] == (900 - 60) // 4 and seen["max"] <= 800.0    # after the skip; clipped
+    assert r0.stats["detector_recordings"] == 1 and r0.stats["detector_events"] == 0 and r0.n_windows == 75
+
+    class Det(SC.Detector):
+        def __call__(self, w, w_ms, start_s, flat):
+            keep = (np.asarray(start_s) >= self.skip_start_s) & ~np.asarray(flat, bool)
+            starts["s"] = np.asarray(start_s)[keep]
+            return super().__call__(w, w_ms, start_s, flat)
+
+    det = Det(predict_event, thr=0.5)
+    st2 = P.Settings(minutes=None, missing="drop")
+    r = P.process_patient([{"path": str(edf)}], st2, seizure_fn=det)
+    s = r.start_s
+    assert not ((s > 336) & (s < 472)).any() and (s == 336).any() and (s == 472).any()   # 400-412 +/- 60 s
+    assert r.stats["windows_seizure"] == 33 and det.stats["events"] == 1          # windows 340 ... 468
+    assert r.stats["detector_events"] == 1
+
+
 def test_seizure_windows_labels(tmp_path):
     edf = write_tuh_edf(tmp_path / edf_name(fake_pid(9)), seconds=300)
     write_csv_bi(edf, [(100, 110, "seiz")])

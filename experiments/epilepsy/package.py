@@ -145,7 +145,8 @@ def side_row(task, stats, loader=None):
 def _diag_task(task, loader=None):
     """Preprocess one patient and write windows19 / windows10. Returns aggregate stats (no arrays)."""
     st = P.Settings(**task["settings"])
-    res = P.process_patient(task["recordings"], st, kind=task["kind"], loader=loader)
+    res = P.process_patient(task["recordings"], st, kind=task["kind"], loader=loader,
+                            seizure_fn=task.get("seizure_fn"))
     out = Path(task["out"])
     if res.n_windows:
         if res.x is not None:
@@ -298,10 +299,14 @@ def read_splits(folder):
 
 
 def run_reuse(out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, intervals_csv=None,
-              seizure_ptp_uv=DEFAULT_SEIZURE_PTP_UV, locked=None, recs=None, loader=None):
+              seizure_ptp_uv=DEFAULT_SEIZURE_PTP_UV, locked=None, recs=None, loader=None, seizure_fn=None,
+              extra_info=None):
     """Build the windows next to the LOCKED tables (decided 28 Nov): labels.csv, meta.csv and splits/ are checked
     against their checkpoint 04 hashes and left untouched; written are windows19/, windows10/, seizure/,
-    side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256. recs: recordings.csv from --work (or given)."""
+    side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256. recs: recordings.csv from --work (or given).
+    seizure_fn: the TUEG Y detector (seizure_cut.Detector, amendment 2), called for every recording the diagnosis
+    windows read; it runs in this process (one worker: the model stays on one GPU). extra_info: added to
+    PACKAGE_INFO.json (e.g. the detector settings)."""
     out, work = Path(out), Path(work)
     check_tables(out, locked)
     t0 = time.time()
@@ -317,6 +322,10 @@ def run_reuse(out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, 
     have = {t["pid"] for t in diag}
     missing = [p for p in labels.pid if grp.get(p) in DIAG_GROUPS and grp.get(p) in groups and p not in have]
     workers = workers or os.cpu_count() or 1
+    if seizure_fn is not None:
+        for t in diag:
+            t["seizure_fn"] = seizure_fn
+        workers = 1
     print(f"{len(diag)} diagnosis / external patients, {len(stage1)} stage 1 patients, {workers} workers"
           f"{f'; {len(missing)} labelled patient(s) without a recording' if missing else ''}", flush=True)
     t1 = time.time()
@@ -359,6 +368,8 @@ def run_reuse(out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, 
                  stats=stats, stage1_splits=stage1_split, workers=workers,
                  labelled_without_recording=len(missing),
                  seconds=dict(windows=round(t2 - t1, 1), seizure=round(t3 - t2, 1), total=round(t3 - t0, 1)))
+    if extra_info:
+        pinfo.update(extra_info)
     with open(out / "PACKAGE_INFO.json", "w") as f:
         json.dump(pinfo, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
     check_tables_unchanged(out, locked)
@@ -371,6 +382,104 @@ def check_tables_unchanged(folder, locked=None):
     for rel, digest in (LOCKED if locked is None else locked).items():
         if sha256(Path(folder) / rel) != digest:
             raise SystemExit(f"{rel} changed during the build")
+
+
+# ----------------------------------------------------------------------------------------------- patch (one group)
+PATCH_DELETED = "PATCH_DELETED.txt"
+_TABLES = ("labels.csv", "meta.csv", "splits/LOCK.sha256")
+
+
+def _manifest_order(rels):
+    return sorted(rels, key=lambda r: Path(r))      # the order write_manifest uses
+
+
+def make_patch(package, stage, patch, group, info=None) -> dict:
+    """Patch for one rebuilt group (PC1/15: TUEG Y after the detector cut).
+    stage: a run_reuse build of only `group` next to copies of the package's locked tables (checked equal).
+    patch (new, empty folder) gets: windows19/<group>/ and windows10/<group>/ from stage; side_variables.csv (the
+    package's rows of the other groups + the rebuilt rows); PACKAGE_INFO.json (the package's, with the group's stats
+    replaced and a "patches" entry); MANIFEST.sha256 of the whole patched package; PATCH_DELETED.txt (the group's
+    files the rebuild no longer has: patients left without a clean window). labels.csv, meta.csv (locked; window
+    counts empty) and splits/ do not change. Returns aggregate counts."""
+    package, stage, patch = Path(package), Path(stage), Path(patch)
+    if patch.exists() and any(patch.iterdir()):
+        raise SystemExit(f"{patch} is not empty")
+    for rel in _TABLES:
+        if sha256(package / rel) != sha256(stage / rel):
+            raise SystemExit(f"{rel} differs between the package and the stage build")
+    old = read_manifest(package)
+    if not old:
+        raise SystemExit("the package has no MANIFEST.sha256")
+    import shutil
+    new = {}
+    for sub in ("windows19", "windows10"):
+        for p in sorted((stage / sub / group).glob("*.npz")):
+            rel = f"{sub}/{group}/{p.name}"
+            dst = patch / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            new[rel] = sha256(dst)
+    prefixes = (f"windows19/{group}/", f"windows10/{group}/")
+    deleted = sorted(r for r in old if r.startswith(prefixes) and r not in new)
+    meta = pd.read_csv(package / "meta.csv", dtype={"pid": str})
+    gp = set(meta.pid[meta.group == group])
+    side_old = pd.read_csv(package / "side_variables.csv", dtype={"pid": str})
+    side_new = pd.read_csv(stage / "side_variables.csv", dtype={"pid": str})
+    side = pd.concat([side_old[~side_old.pid.isin(gp)], side_new[side_new.pid.isin(gp)]]).sort_values("pid")
+    patch.mkdir(parents=True, exist_ok=True)
+    side.to_csv(patch / "side_variables.csv", index=False)
+    pinfo = json.loads((package / "PACKAGE_INFO.json").read_text())
+    sinfo = json.loads((stage / "PACKAGE_INFO.json").read_text())
+    pinfo["stats"]["windows"][group] = sinfo["stats"]["windows"][group]
+    entry = dict(group=group, date=sinfo.get("date"), code_commit=sinfo.get("code_commit"),
+                 files_replaced=len([r for r in new if r in old]), files_added=len([r for r in new if r not in old]),
+                 files_deleted=len(deleted), manifest_before_sha256=sha256(package / "MANIFEST.sha256"),
+                 preprocessing=sinfo.get("preprocessing"), **(info or {}))
+    pinfo.setdefault("patches", []).append(entry)
+    with open(patch / "PACKAGE_INFO.json", "w") as f:
+        json.dump(pinfo, f, indent=2, default=lambda o: o.item() if hasattr(o, "item") else str(o))
+    (patch / PATCH_DELETED).write_text("".join(f"{r}\n" for r in deleted), newline="\n")
+    man = {r: d for r, d in old.items() if not r.startswith(prefixes)}
+    man.update(new)
+    man["side_variables.csv"] = sha256(patch / "side_variables.csv")
+    man["PACKAGE_INFO.json"] = sha256(patch / "PACKAGE_INFO.json")
+    with open(patch / "MANIFEST.sha256", "w", newline="\n") as f:
+        for r in _manifest_order(man):
+            f.write(f"{man[r]}  {r}\n")
+    return dict(group=group, files_replaced=entry["files_replaced"], files_added=entry["files_added"],
+                files_deleted=len(deleted), manifest_files=len(man), manifest_sha256=sha256(patch / "MANIFEST.sha256"))
+
+
+def apply_patch(package, patch, backup=None) -> list[str]:
+    """Copy a make_patch folder over a package (deleting the files in PATCH_DELETED.txt), then verify the result
+    against the patch's MANIFEST.sha256. backup: folder that first receives a copy of every file replaced or deleted.
+    Returns verify()'s problems (empty = the patched package matches)."""
+    import shutil
+    import stat
+    package, patch = Path(package), Path(patch)
+    rels = [p.relative_to(patch).as_posix() for p in patch.rglob("*") if p.is_file() and p.name != PATCH_DELETED]
+    dl = patch / PATCH_DELETED
+    deleted = [r for r in dl.read_text().splitlines() if r.strip()] if dl.is_file() else []
+    if backup:
+        backup = Path(backup)
+        for rel in rels + deleted:
+            src = package / rel
+            if src.is_file():
+                dst = backup / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+    for rel in rels:
+        dst = package / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists():
+            os.chmod(dst, stat.S_IWRITE | stat.S_IREAD)
+        shutil.copyfile(patch / rel, dst)
+    for rel in deleted:
+        p = package / rel
+        if p.exists():
+            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            p.unlink()
+    return verify(package)
 
 
 def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, expect=False,
@@ -468,9 +577,24 @@ def main():
     ap.add_argument("--reuse-tables", action="store_true",
                     help="--out already holds the locked labels.csv, meta.csv and splits/ (checked against checkpoint "
                          "04); write only the windows, side_variables.csv, PACKAGE_INFO.json and MANIFEST.sha256")
+    ap.add_argument("--apply-patch", metavar="PATCH", help="unpacked package_patch_<group>_<date> folder to copy over "
+                    "--to (files in PATCH_DELETED.txt are deleted), then verify the result")
+    ap.add_argument("--to", metavar="FOLDER", help="with --apply-patch: the package folder (NS_DATA)")
+    ap.add_argument("--backup", metavar="FOLDER", help="with --apply-patch: copy replaced / deleted files here first")
     a = ap.parse_args()
     if a.core and not a.verify:
         ap.error("--core only goes with --verify")
+    if a.apply_patch:
+        if not a.to:
+            ap.error("--apply-patch needs --to")
+        probs = apply_patch(a.to, a.apply_patch, a.backup)
+        if probs:
+            print(f"PATCH APPLIED, VERIFY FAILED: {len(probs)} problem(s)")
+            for p in probs[:50]:
+                print("  " + p)
+            sys.exit(1)
+        print(f"patch applied, verify OK: {len(read_manifest(a.to))} files match MANIFEST.sha256")
+        return
     if a.verify:
         probs = verify(a.verify, core=a.core)
         if probs:
