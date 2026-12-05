@@ -566,16 +566,52 @@ def test_pretrained_arm_needs_stage1_checkpoint(pkg, tmp_path, monkeypatch):
     assert cfg["init_ckpt"].endswith("s1_eegnet_s0.pt") and cfg["arm"] == "pre"
 
 
-def test_hybrid_maps_from_fit_patients_only_and_cached(pkg, tmp_path):
+def test_hybrid_seqcnn_use_the_study_template(pkg, tmp_path, monkeypatch):
+    """5 Dec (PC4/04): hybrid / seqcnn get the pinned study template, the same in every fold; no per-fold fit."""
+    import _planted_template as PT
+    planted, sha = PT.plant(tmp_path / "tpl", monkeypatch)
+    seen = []
+    real_fit = STUB.fit
+    monkeypatch.setattr(STUB, "fit", lambda name, tr, va, cfg, pr: seen.append(cfg["maps"]) or real_fit(name, tr, va, cfg, pr))
+    monkeypatch.setattr(J, "_pc4_map_fitter", lambda: pytest.fail("per-fold map fitting called in a job"))
+    for jid in ("scr_hybrid_B_r0_f3_s0_scratch", "scr_seqcnn_A_r0_f1_s0_scratch"):
+        assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", quiet=True) == "done"
+        res = json.loads((tmp_path / "res" / jid / "results.json").read_text())
+        assert res["maps"]["sha256"] == sha and res["maps"]["source"] == "study template"
+        assert res["cfg"]["maps"] == res["maps"]
+    assert len(seen) == 2
+    for m in seen:
+        np.testing.assert_allclose(m, planted, rtol=1e-6, atol=1e-6)     # the planted maps, unchanged
+    assert not (tmp_path / "res" / "maps").exists()                       # nothing fitted, nothing cached
+
+
+def test_hybrid_job_stops_on_wrong_or_missing_template(pkg, tmp_path, monkeypatch):
+    import _planted_template as PT
+    PT.plant(tmp_path / "tpl", monkeypatch, pin=False)                    # pinned SHA is the real one: mismatch
+    jid = "scr_hybrid_A_r0_f0_s0_scratch"
+    assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", quiet=True) == "failed"
+    assert "SHA-256" in (tmp_path / "res" / jid / "log.txt").read_text()
+    monkeypatch.setenv("NS_STUDY_TEMPLATE", str(tmp_path / "missing.json"))
+    jid = "scr_seqcnn_A_r0_f0_s0_scratch"
+    assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", quiet=True) == "failed"
+    assert "FileNotFoundError" in (tmp_path / "res" / jid / "log.txt").read_text()
+
+
+def test_map_stand_in_refused_on_a_real_package(tmp_path):
+    from types import SimpleNamespace
+    (tmp_path / "PACKAGE_INFO.json").write_text('{"fake": false}')
+    with pytest.raises(ValueError, match="fake packages only"):
+        J.fold_maps_with_record("scr_hybrid_A_r0_f0_s0_scratch", SimpleNamespace(root=tmp_path, pids=[]),
+                                fitter=STUB.fit_maps)
+
+
+def test_hybrid_stand_in_sees_fit_patients_only(pkg, tmp_path):
     STUB.SEEN_BY_MAPS.clear()
-    for model in ("hybrid", "seqcnn"):
-        jid = f"scr_{model}_B_r0_f3_s0_scratch"
-        assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", map_fitter=STUB.fit_maps,
-                         quiet=True) == "done"
-    assert len(STUB.SEEN_BY_MAPS) == 1                                   # fitted once per fold and run
-    a = J.assemble("scr_hybrid_B_r0_f3_s0_scratch", pkg)
-    assert STUB.SEEN_BY_MAPS[0] == a.fit.pids
-    assert (tmp_path / "res" / "maps" / "maps_B_r0_f3_windows19.npy").is_file()
+    jid = "scr_hybrid_B_r0_f3_s0_scratch"
+    assert R.run_one(jid, pkg, tmp_path / "res", "_runner_stub", device="cpu", map_fitter=STUB.fit_maps,
+                     quiet=True) == "done"
+    assert STUB.SEEN_BY_MAPS == [J.assemble(jid, pkg).fit.pids]
+    assert json.loads((tmp_path / "res" / jid / "results.json").read_text())["maps"]["sha256"] is None
 
 
 def test_predict_fallback_without_first_minutes(pkg):

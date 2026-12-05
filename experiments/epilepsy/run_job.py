@@ -368,8 +368,8 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
             ok = J.preload_sets([asm.fit, asm.val], bands)
             log(f"preload {'on' if ok else 'skipped (does not fit the RAM budget)'}: {need / 2**30:.2f} GB, bands {bands}")
         train = importlib.import_module(train_module)
-        maps = J.fold_maps(job, asm.fit, fitter=map_fitter, cache_dir=results / "maps") \
-            if job.model in J.NEEDS_MAPS else None
+        maps, maps_rec = J.fold_maps_with_record(job, asm.fit, fitter=map_fitter) \
+            if job.model in J.NEEDS_MAPS else (None, None)
         cfg = build_cfg(job, train, device, cfg_overrides, maps)
         set_determinism(job.net_seed)
         t_fit = time.time()
@@ -389,7 +389,7 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
                "run": job.run, "repeat": job.repeat, "fold": job.fold, "seed": job.seed, "arm": job.arm,
                "unit": job.unit, "seeds": {"fold_seed": job.fold_seed, "net_seed": job.net_seed,
                                            "rule": "fold seed 100*r+f; network seed fold seed + 1000*k"},
-               "cfg": {k: (v if k != "maps" else "fold maps (cached in NS_RESULTS/maps)") for k, v in cfg.items()},
+               "cfg": {k: (v if k != "maps" else maps_rec) for k, v in cfg.items()}, "maps": maps_rec,
                "train_module": train_module, "code": code_commit(), "machine": machine or socket.gethostname(),
                "environment": environment(), "split_lock_sha256": pkg.lock_sha, "package": pkg.info(),
                "counts": asm.counts(), "fit_without_windows": asm.extra.get("fit_without_windows", 0),

@@ -50,9 +50,9 @@ ARMS = ("scratch", "pre")
 RAND_ARM = "rand"
 DEEP_MODELS = ("eegnet", "deep4", "shallow", "hybrid", "seqcnn", "labram", "cbramod")
 FOUNDATION_MODELS = ("labram", "cbramod")
-L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr")
+L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr", "microstates_koenig_lr")   # koenig: secondary (5 Dec)
 N_REPEATS, N_FOLDS, N_SEEDS = 3, 5, 5
-LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "eegnet": 1, "deep4": 1, "shallow": 1,
+LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "microstates_koenig_lr": 0, "eegnet": 1, "deep4": 1, "shallow": 1,
          "hybrid": 2, "seqcnn": 2, "labram": 3, "cbramod": 3}
 # bands a model reads (for preloading only; the model itself asks for what it needs)
 MODEL_BANDS = {"hybrid": ("x", "x_ms"), "seqcnn": ("x_ms",)}
@@ -655,26 +655,30 @@ def assemble(job, data, **set_kw) -> Assembly:
 
 # ----------------------------------------------------------------------------------------------- microstate maps
 
-def fold_maps(job, fit_set: PatientSet, fitter=None, cache_dir=None):
-    """Microstate maps (K x C) for a fold and run, fitted ONCE on the fit patients only and cached as
-    <cache_dir>/maps_<run>_r<r>_f<f>_<windows folder>.npy, so every model of the fold and run (Level 0 and the
-    hybrids) uses the same maps. fitter(fit_set, seed) -> array is PC4's map function (shared/INTERFACES.md);
-    until it is on NeuroState_V2 the tests pass a stand-in."""
+def fold_maps_with_record(job, fit_set: PatientSet, fitter=None):
+    """Microstate maps (4 x C, float32) for hybrid / seqcnn, and the record for results.json.
+
+    5 Dec (DECISIONS "Study template final"; PC4/04, one-off ownership exception): the ONE study template, the same
+    maps for every fold, run and model, loaded with study_template.load_template(sha256=TEMPLATE_SHA256). A missing
+    file or one with another SHA-256 raises, so the job stops. No map is fitted per fold and nothing is cached.
+    `fitter(fit_set, seed)` is a stand-in for tests on a FAKE package only; a real package refuses it."""
     job = parse_job_id(job) if isinstance(job, str) else job
-    cache_dir = Path(cache_dir or Path(os.environ.get("NS_RESULTS", ".")) / "maps")
-    path = cache_dir / f"maps_{job.run}_r{job.repeat}_f{job.fold}_{job.windows_folder}.npy"
-    if path.is_file():
-        return np.load(path)
-    if fitter is None:
-        fitter = _pc4_map_fitter()
-    out = fitter(fit_set, job.fold_seed)
-    # PC4's level0.microstate_lr.fit_fold_maps returns (maps [4, C], GEV, pids used); stand-ins return the maps.
-    maps = np.asarray(out[0] if isinstance(out, tuple) else out, dtype=np.float32)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f".tmp{os.getpid()}.npy")
-    np.save(tmp, maps)
-    os.replace(tmp, path)
-    return maps
+    if fitter is not None:
+        if not _is_fake(fit_set.root):
+            raise ValueError("a map fitter stand-in is for fake packages only: real jobs use the study template")
+        out = fitter(fit_set, job.fold_seed)
+        maps = np.asarray(out[0] if isinstance(out, tuple) else out, dtype=np.float32)
+        return maps, {"source": "stand-in fitter (fake package, tests only)", "sha256": None}
+    from experiments.epilepsy import study_template as ST
+    path = ST.default_path()
+    maps = np.asarray(ST.load_template(path, sha256=ST.TEMPLATE_SHA256), dtype=np.float32)
+    return maps, {"source": "study template", "file": path.name, "sha256": ST.TEMPLATE_SHA256,
+                  "backfit": "every sample of x_ms (argmax |r|, no smoothing)"}
+
+
+def fold_maps(job, fit_set: PatientSet, fitter=None, cache_dir=None):
+    """The maps only (see fold_maps_with_record). `cache_dir` is ignored since 5 Dec (no per-fold fit to cache)."""
+    return fold_maps_with_record(job, fit_set, fitter)[0]
 
 
 def _pc4_map_fitter():

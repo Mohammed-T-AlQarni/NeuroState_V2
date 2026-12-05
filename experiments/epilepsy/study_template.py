@@ -45,6 +45,9 @@ from experiments.epilepsy.level0 import microstate_lr as M
 from experiments.epilepsy.level0.common import CH19, SFREQ, code_commit
 
 FILE_NAME = "study_template.json"
+# THE pinned final template (PC1/12a, DECISIONS 5 Dec "Study template final"). Every map user (Level 0 microstates,
+# hybrid / seqcnn jobs, stage 1) loads it with load_template(sha256=TEMPLATE_SHA256); one constant, read at call time.
+TEMPLATE_SHA256 = "7c321de26a05aac537019f28db895e093ca5ce0df33611a4bdb43d5a5ffbae5b"
 MAX_PEAKS = 1_000_000
 N_INIT = 100                 # the pooled fit and the group step of the two-step fit
 N_INIT_PATIENT = 10          # the per-patient step of the two-step fit
