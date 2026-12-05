@@ -280,6 +280,20 @@ def make_model(name, n_chans=19, n_times=512, dropout=0.5, fm_pretrained=True):
     return build_model(name, n_chans=n_chans, n_times=n_times, n_classes=2, dropout=dropout)
 
 
+def start_weights(model_name, model, net_seed_) -> dict:
+    """What the network started from (amendment 1, item 6): published foundation weights (file, SHA-256, in_uv)
+    or a random initialisation from the network seed. Goes into the checkpoint's info and results.json."""
+    if model_name in FOUNDATION_MODELS:
+        info = getattr(model, "pretrained_info", None)
+        mcfg = getattr(model, "config", None) or {}
+        return json.loads(json.dumps({
+            "kind": "published weights" if info else "random init (authors' initialisation)",
+            "pretrained": info is not None, "pretrained_info": info, "in_uv": mcfg.get("in_uv"),
+            "net_seed": int(net_seed_)}, default=str))
+    return {"kind": "random init", "pretrained": False, "pretrained_info": None, "in_uv": None,
+            "net_seed": int(net_seed_)}
+
+
 def stage1_maps(train_set: SeizureSet, seed=0, cache_dir=None, fitter=None):
     """[4, C] microstate maps of the TUSZ stage 1 training patients from the shared map function (PC4's
     level0.microstate_lr.fit_fold_maps), fitted once and cached as <cache_dir>/maps_s1_tusz_train.npy.
@@ -319,6 +333,7 @@ class Stage1Fit:
     best_dev_auc: float = float("nan")
     minutes: float = 0.0
     counts: dict = field(default_factory=dict)
+    start_weights: dict = field(default_factory=dict)
 
     @property
     def inputs(self):
@@ -331,7 +346,8 @@ class Stage1Fit:
                 "n_chans": int(getattr(self.model, "n_chans", 19)), "inputs": list(self.inputs),
                 "torch": torch.__version__, "cuda": torch.version.cuda,
                 "gpu": torch.cuda.get_device_name(dev) if dev.type == "cuda" else "cpu",
-                "fm_pretrained": bool(self.cfg.get("fm_pretrained", True)) if self.name in FOUNDATION_MODELS else None}
+                "fm_pretrained": bool(self.cfg.get("fm_pretrained", True)) if self.name in FOUNDATION_MODELS else None,
+                "start_weights": self.start_weights}
 
 
 # ----------------------------------------------------------------------------------------------- prediction
@@ -409,6 +425,7 @@ def fit_stage1(model_name, seed, cfg=None, progress=None, sets=None) -> Stage1Fi
     seiz, bg = window_index(train)
     n_chans = int(np.shape(train.windows_at(train.pids[0], [0], "x"))[1])
     model = make_model(model_name, n_chans=n_chans, dropout=cfg["dropout"], fm_pretrained=cfg["fm_pretrained"])
+    started_from = start_weights(model_name, model, ns)
     maps = None
     if model_name in NEEDS_MAPS:
         maps = np.asarray(cfg["maps"], dtype=np.float32) if cfg["maps"] is not None else \
@@ -504,7 +521,8 @@ def fit_stage1(model_name, seed, cfg=None, progress=None, sets=None) -> Stage1Fi
     if dev is not None:
         counts["dev"] = {"patients": len(dev.pids)}
     return Stage1Fit(model_name, model, maps, cfg, int(seed), ns, st["history"], st["best_epoch"],
-                     st["best_auc"] if cfg["validate"] else float("nan"), (time.time() - t0) / 60, counts)
+                     st["best_auc"] if cfg["validate"] else float("nan"), (time.time() - t0) / 60, counts,
+                     start_weights=started_from)
 
 
 # ----------------------------------------------------------------------------------------------- checkpoints
@@ -614,7 +632,8 @@ def run_s1_job(job_id, data=None, results=None, device=None, machine=None, cfg_o
         res = {"job_id": job.id, "status": "done", "round": "s1", "model": job.model, "seed": job.seed,
                "seeds": {"net_seed": fit.net_seed, "rule": "stage 1 network seed 1000*k"},
                "cfg": {k: (v if k != "maps" else ("given" if v is not None else None)) for k, v in cfg.items()},
-               "fit": fit.info(), "history": fit.history, "counts": fit.counts, "scores": scores,
+               "fit": fit.info(), "start_weights": fit.start_weights, "history": fit.history, "counts": fit.counts,
+               "scores": scores,
                "eval_scored": score_eval, "checkpoint": {"file": ckpt.name, "sha256": J.sha256(ckpt)},
                "maps": None if fit.maps is None else {"file": MAPS_FILE, "shape": list(np.shape(fit.maps))},
                "code": R.code_commit(), "machine": machine or socket.gethostname(),

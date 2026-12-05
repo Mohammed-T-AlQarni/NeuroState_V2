@@ -1,21 +1,31 @@
-"""The study microstate template (PC1; ops prompt PC1/12, DECISIONS 4 Dec "Microstate maps: one study template").
+"""The study microstate template (PC1; ops prompts PC1/12 and PC1/12a, DECISIONS 4 Dec "Microstate maps: one study
+template", preregistration amendment 1 of 5 Dec).
 
-One fixed set of 4 maps for the whole study, fitted once on the BACKGROUND windows (y == 0) of TUSZ train patients
-that are in none of T1-T4, from the derived 2-20 Hz band of the stage 1 cache. No labels other than the seizure
-mask are read, and no score is computed here.
+One fixed set of 4 maps for the whole study, fitted once on the BACKGROUND windows (y == 0) of the 300 TUSZ train
+patients that are in no T1-T4 set and no run B / C training set, from the derived 2-20 Hz band of the stage 1 cache.
+No labels other than the seizure mask are read, and no score is computed here.
 
-    fit_template(pids, seed, max_peaks=1_000_000, n_init=100)  -> dict (maps [4, 19], GEV, ...)
+    fit_template(pids, seed)                  -> dict (maps [4, 19], GEV, ...); method "two_step", clean=True
     save_template(d, path=None) / load_template(path=None)    -> JSON at NS_WORKSPACE/epilepsy/templates/
-    match(maps, template)                                     -> (order, |r|): maps[order] is in template order
-    backfit_gev(template, data)                               -> GEV of fixed maps on samples or windows
+    match(maps, template)                     -> (order, |r|): maps[order] is in template order
+    backfit_gev(template, data)               -> GEV of fixed maps on samples or windows
+    clean_peaks(peaks)                        -> one patient's peaks scaled by its median GFP, loud peaks dropped
 
 Peaks: every GFP peak of each patient's background windows (level0.microstate_lr.all_peaks), equal per patient up
 to `max_peaks` in total, by the same water-filling as the fold maps (level0.microstate_lr.pooled_peaks, reused).
-Maps: modified k-means K = 4 (experiments.microstates.fit_maps, Pycrostates, max_iter 300, polarity-invariant).
+
+Method (amendment 1, 5 Dec; the default):
+  - CLEANING (only for estimating the maps; backfitting labels every sample): per patient, GFP / median GFP, and the
+    peaks above 2.5 x the patient's median GFP are dropped;
+  - TWO-STEP FIT: 4 maps per patient (n_init 10, patients with >= 200 cleaned peaks), then 4 group maps from all
+    the patient maps (n_init 100). Both steps: modified k-means K = 4 (experiments.microstates.fit_maps,
+    Pycrostates, max_iter 300, polarity-invariant).
+`method="pooled"` (one modified k-means on all peaks; PC1/12, failed both preregistered rules) is kept for the
+record only.
 
 Fixed rules (so the same peaks always give the same numbered, signed maps):
-  - NUMBERING: maps 1-4 in descending GEV contribution on the fitting peaks (each peak counted for the map it
-    correlates with best, |r|, weighted by GFP^2 as in the GEV);
+  - NUMBERING: maps 1-4 in descending GEV contribution on the fitting peaks (the cleaned peaks by default; each
+    peak counted for the map it correlates with best, |r|, weighted by GFP^2 as in the GEV);
   - SIGN: each map is flipped so that its electrode with the largest absolute value is positive. Polarity carries
     no meaning in microstates (backfitting and matching use |r|); the rule only fixes how the file is written.
 The template file is not committed (DECISIONS 4 Dec); its SHA-256 goes into the checkpoint.
@@ -36,9 +46,14 @@ from experiments.epilepsy.level0.common import CH19, SFREQ, code_commit
 
 FILE_NAME = "study_template.json"
 MAX_PEAKS = 1_000_000
-N_INIT = 100
+N_INIT = 100                 # the pooled fit and the group step of the two-step fit
+N_INIT_PATIENT = 10          # the per-patient step of the two-step fit
+MIN_PATIENT_PEAKS = 200      # a patient enters the per-patient step with at least this many (cleaned) peaks
+CLEAN_MAX = 2.5              # peaks above CLEAN_MAX x the patient's median GFP are dropped
+METHODS = ("two_step", "pooled")
 NUMBERING_RULE = "descending GEV contribution on the fitting peaks"
 SIGN_RULE = "largest-|value| electrode positive"
+CLEAN_RULE = f"per patient: peaks / median GFP; peaks with GFP > {CLEAN_MAX} x median dropped"
 
 
 def default_path() -> Path:
@@ -102,6 +117,19 @@ def number_and_sign(maps, peaks):
     return maps, contrib
 
 
+def clean_peaks(peaks, max_ratio=CLEAN_MAX) -> np.ndarray:
+    """One patient's peaks [C, n] -> [C, m]: divided by the patient's median GFP, peaks whose GFP is above
+    `max_ratio` x that median dropped (order kept). Used only to estimate maps."""
+    p = np.asarray(peaks, dtype=np.float64)
+    if p.shape[1] == 0:
+        return p
+    g = p.std(axis=0)
+    med = float(np.median(g))
+    if med <= 0:
+        return p[:, :0]
+    return p[:, g <= max_ratio * med] / med
+
+
 def match(maps, template):
     """One-to-one assignment of `maps` to the template maps maximising the summed |r| (polarity ignored).
     Returns (order [K], r [K]): maps[order[j]] is matched to template map j with |r| = r[j]."""
@@ -131,8 +159,21 @@ def _stage1_train_set():
     return sets["train"]
 
 
-def fit_template(pids, seed, max_peaks=MAX_PEAKS, n_init=N_INIT, sset=None, load=None) -> dict:
-    """Fit the study template on the background windows of `pids` (a SeizureSet of TUSZ train by default)."""
+def _patient_maps(peaks, seed, n_init, n_jobs):
+    """[4, C] maps of each patient (list of [C, n] peak arrays), in input order."""
+    one = lambda p: msx.fit_maps([p], CH19, SFREQ, seed=seed, n_init=n_init)[0]  # noqa: E731
+    if n_jobs == 1:
+        return [one(p) for p in peaks]
+    from joblib import Parallel, delayed
+    return Parallel(n_jobs=n_jobs)(delayed(one)(p) for p in peaks)
+
+
+def fit_template(pids, seed, max_peaks=MAX_PEAKS, n_init=N_INIT, sset=None, load=None, method="two_step",
+                 clean=True, n_init_patient=N_INIT_PATIENT, min_patient_peaks=MIN_PATIENT_PEAKS, n_jobs=1) -> dict:
+    """Fit the study template on the background windows of `pids` (a SeizureSet of TUSZ train by default).
+    `n_jobs` only parallelises the per-patient step (same result for any value)."""
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {METHODS}")
     t0 = time.perf_counter()
     if load is None:
         sset = sset if sset is not None else _stage1_train_set()
@@ -141,20 +182,39 @@ def fit_template(pids, seed, max_peaks=MAX_PEAKS, n_init=N_INIT, sset=None, load
             raise ValueError(f"{len(missing)} patient(s) are not in the stage 1 training set")
         load = background_loader(sset)
     pids = sorted(pids)
-    peaks, shares = M.pooled_peaks(pids, load, seed, total=max_peaks)
-    keep = [i for i, p in enumerate(peaks) if p.shape[1] > 0]
-    peaks = [peaks[i] for i in keep]
-    if not peaks:
+    raw, _ = M.pooled_peaks(pids, load, seed, total=max_peaks)
+    raw = [p for p in raw if p.shape[1] > 0]
+    if not raw:
         raise ValueError("no GFP peaks in the background windows of these patients")
-    maps, gev_fit = msx.fit_maps(peaks, CH19, SFREQ, seed=seed, n_init=n_init)
+    peaks = [clean_peaks(p) for p in raw] if clean else raw
+    peaks = [p for p in peaks if p.shape[1] > 0]
     pooled = np.concatenate(peaks, axis=1)
+    raw_all = np.concatenate(raw, axis=1)
+    out = {"name": "NeuroState study template", "labels": ["1", "2", "3", "4"], "channel_order": list(CH19),
+           "method": method, "clean": bool(clean), "clean_rule": CLEAN_RULE if clean else None}
+    if method == "pooled":
+        maps, gev_fit = msx.fit_maps(peaks, CH19, SFREQ, seed=seed, n_init=n_init)
+        n_two = None
+    else:
+        two = [p for p in peaks if p.shape[1] >= min_patient_peaks]
+        if not two:
+            raise ValueError(f"no patient has {min_patient_peaks} or more peaks for the per-patient step")
+        pm = _patient_maps(two, seed, n_init_patient, n_jobs)
+        maps, _ = msx.fit_maps([np.concatenate(pm, axis=0).T], CH19, SFREQ, seed=seed, n_init=n_init)
+        gev_fit, n_two = None, len(two)
     maps, contrib = number_and_sign(maps, pooled)
-    return {"name": "NeuroState study template", "labels": ["1", "2", "3", "4"], "channel_order": list(CH19),
-            "maps": maps.tolist(), "gev": float(gev_fit), "gev_backfit": backfit_gev(maps, pooled),
-            "gev_per_map": [float(c) for c in contrib], "n_patients": len(peaks), "n_peaks": int(pooled.shape[1]),
-            "max_peaks": int(max_peaks), "n_init": int(n_init), "seed": int(seed), "band": "x_ms 2-20 Hz (derived)",
-            "windows": "background only (y == 0)", "numbering_rule": NUMBERING_RULE, "sign_rule": SIGN_RULE,
-            "code_commit": code_commit(), "minutes": round((time.perf_counter() - t0) / 60, 2)}
+    gev_bf = backfit_gev(maps, pooled)
+    out.update({
+        "maps": maps.tolist(), "gev": float(gev_fit) if gev_fit is not None else gev_bf, "gev_backfit": gev_bf,
+        "gev_raw_peaks": backfit_gev(maps, raw_all) if clean else gev_bf,
+        "gev_per_map": [float(c) for c in contrib], "n_patients": len(peaks), "n_patients_two_step": n_two,
+        "n_peaks_raw": int(raw_all.shape[1]), "n_peaks": int(pooled.shape[1]), "max_peaks": int(max_peaks),
+        "n_init": int(n_init), "n_init_patient": int(n_init_patient) if method == "two_step" else None,
+        "min_patient_peaks": int(min_patient_peaks) if method == "two_step" else None, "seed": int(seed),
+        "band": "x_ms 2-20 Hz (derived)", "windows": "background only (y == 0)",
+        "numbering_rule": NUMBERING_RULE, "sign_rule": SIGN_RULE, "code_commit": code_commit(),
+        "minutes": round((time.perf_counter() - t0) / 60, 2)})
+    return out
 
 
 def save_template(d, path=None) -> tuple:
@@ -189,14 +249,16 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-peaks", type=int, default=MAX_PEAKS)
     ap.add_argument("--n-init", type=int, default=N_INIT)
+    ap.add_argument("--method", choices=METHODS, default="two_step")
+    ap.add_argument("--n-jobs", type=int, default=1, help="parallel per-patient fits (same result for any value)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     if a.fit:
         pids = [p.strip() for p in Path(a.fit).read_text().splitlines() if p.strip()]
-        d = fit_template(pids, a.seed, a.max_peaks, a.n_init)
+        d = fit_template(pids, a.seed, a.max_peaks, a.n_init, method=a.method, n_jobs=a.n_jobs)
         p, sha = save_template(d, a.out)
-        print(f"wrote {p}\nsha256 {sha}\nGEV {d['gev']:.4f}, {d['n_patients']} patients, {d['n_peaks']} peaks, "
-              f"{d['minutes']} min")
+        print(f"wrote {p}\nsha256 {sha}\nGEV {d['gev']:.4f} ({d['method']}), {d['n_patients']} patients, "
+              f"{d['n_peaks_raw']} peaks ({d['n_peaks']} after cleaning), {d['minutes']} min")
     else:
         p = Path(a.out) if a.out else default_path()
         maps = load_template(p)

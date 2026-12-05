@@ -136,6 +136,8 @@ def test_fit_checkpoint_loads_into_load_encoder(pkg, sets, tmp_path):
     with torch.no_grad():
         assert torch.allclose(model(x), fit.model(x), atol=1e-6)
     assert info["model"] == "eegnet" and info["seed"] == 0
+    assert info["start_weights"] == {"kind": "random init", "pretrained": False, "pretrained_info": None,
+                                     "in_uv": None, "net_seed": 0}
 
 
 @pytest.mark.parametrize("name", ["hybrid", "seqcnn"])
@@ -200,6 +202,21 @@ def test_foundation_model_head_first(sets, tmp_path):
     ck = S.save_checkpoint(fit, tmp_path / "s1_labram_s0.pt")
     m = F.build_model("labram", pretrained=False)
     assert T.load_encoder(m, ck)
+    sw = torch.load(ck, weights_only=True)["info"]["start_weights"]           # start weights recorded (amendment 1)
+    assert sw["pretrained"] is False and sw["pretrained_info"] is None and sw["in_uv"] == 1.0
+    assert sw["kind"].startswith("random init")
+
+
+def test_start_weights_records_published_weights():
+    """With published weights the record carries the wrapper's pretrained_info (file, SHA-256) and in_uv."""
+    class Stub(nn.Module):
+        pretrained_info = {"file": "labram-base.pth", "sha256": "7c50583826af" + "0" * 52, "n_loaded": 3}
+        config = {"in_uv": 1.0}
+
+    sw = S.start_weights("labram", Stub(), 0)
+    assert sw == {"kind": "published weights", "pretrained": True, "in_uv": 1.0, "net_seed": 0,
+                  "pretrained_info": Stub.pretrained_info}
+    assert json.loads(json.dumps(sw)) == sw
 
 
 def test_unknown_cfg_key_is_refused():
@@ -273,6 +290,7 @@ def test_job_writes_checkpoint_and_scores_eval_for_seed0_only(pkg, tmp_path):
     r0 = json.loads((res / "s1_eegnet_s0" / "results.json").read_text())
     assert set(r0["scores"]) == {"tusz_dev", "tusz_eval"} and r0["eval_scored"]   # seed 0: eval once
     assert r0["checkpoint"]["sha256"] == J.sha256(ck / "s1_eegnet_s0.pt")
+    assert r0["start_weights"]["kind"] == "random init" and r0["fit"]["start_weights"] == r0["start_weights"]
     m = pd.read_csv(res / "s1_eegnet_s0" / "s1_metrics.csv")
     assert set(m.split) == {"tusz_dev", "tusz_eval"} and "pid" not in m.columns
     # finished: skipped, never overwritten; a rerun of seed 0 does not score eval again
