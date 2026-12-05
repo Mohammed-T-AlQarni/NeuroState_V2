@@ -15,7 +15,6 @@ from experiments.epilepsy import jobs as J
 from experiments.epilepsy import merge as MG
 from experiments.epilepsy import report as RP
 from experiments.epilepsy import run_job as R
-from experiments.epilepsy.level0 import microstate_lr as MS
 from experiments.epilepsy.level0 import run_l0 as RL
 
 import _runner_stub as STUB
@@ -45,8 +44,8 @@ def world(tmp_path_factory):
                        map_fitter=STUB.fit_maps, cfg_overrides={"max_epochs": 2}, quiet=True)
         assert st == "done", row.job_id
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(MS, "N_INIT", 2)
-        mp.setattr(MS, "MAX_TOTAL_PEAKS", 3000)
+        import _planted_template as PT
+        PT.plant(base / "tpl", mp)                # microstates_lr backfits the (planted) study template (5 Dec)
         for jid in l0.job_id:
             RL.run_job(jid, pkg, res["PC4"], cache_dir=base / "features", quiet=True, machine="PC4")
     for folder in res.values():                   # same commit everywhere (the runners read git differently)

@@ -7,10 +7,13 @@ import pytest
 
 from experiments import microstates as msx
 from experiments.epilepsy import fake_data as fd
+from experiments.epilepsy import study_template as ST
 from experiments.epilepsy.level0 import common as C
 from experiments.epilepsy.level0 import microstate_lr as MS
 from experiments.epilepsy.level0 import run_l0 as RL
 from experiments.epilepsy.level0 import spectral as SP
+
+import _planted_template as PT
 
 
 @pytest.fixture(scope="module")
@@ -214,9 +217,69 @@ def test_same_seed_same_maps(pkg, fast_ms):
     np.testing.assert_array_equal(a[3], b[3])
 
 
+# --------------------------------------------------------------------------- study template (5 Dec, PC4/04)
+def test_study_template_right_sha_loads_wrong_sha_refused(tmp_path, monkeypatch):
+    planted, sha = PT.plant(tmp_path, monkeypatch, pin=False)
+    np.testing.assert_allclose(ST.load_template(sha256=sha), planted)
+    with pytest.raises(ValueError, match="SHA-256"):
+        ST.load_template(sha256="0" * 64)
+    with pytest.raises(ValueError, match="SHA-256"):
+        MS.study_maps()                                   # pinned SHA is the real template's: the planted file is refused
+    monkeypatch.setattr(ST, "TEMPLATE_SHA256", sha)
+    maps, rec = MS.study_maps()
+    np.testing.assert_allclose(maps, planted)
+    assert rec["sha256"] == sha and rec["file"] == ST.FILE_NAME
+    monkeypatch.setenv("NS_STUDY_TEMPLATE", str(tmp_path / "missing.json"))
+    with pytest.raises(FileNotFoundError):
+        MS.study_maps()
+
+
+def test_pinned_sha_is_the_final_template():
+    assert ST.TEMPLATE_SHA256 == "7c321de26a05aac537019f28db895e093ca5ce0df33611a4bdb43d5a5ffbae5b"
+
+
+def test_real_study_template_if_present():
+    try:
+        maps, rec = MS.study_maps()
+    except (FileNotFoundError, RuntimeError):
+        pytest.skip("study template not unpacked on this PC")
+    assert maps.shape == (4, 19) and rec["sha256"] == ST.TEMPLATE_SHA256
+
+
+def test_backfit_labels_every_sample(pkg):
+    _, x_ms, st = _x(pkg)
+    maps = PT.planted_maps(3)
+    labs = MS.window_labels(x_ms, maps)
+    assert labs.shape == (x_ms.shape[0], x_ms.shape[2])                  # one label per sample, none dropped
+    assert set(np.unique(labs)) <= {0, 1, 2, 3}
+    w = x_ms[0].astype(np.float64)
+    want = np.abs(msx._unit(maps, 1) @ msx._unit(w, 0)).argmax(0)       # argmax |r| at every sample, no smoothing
+    np.testing.assert_array_equal(labs[0], want)
+    f = MS.patient_features(x_ms, st, maps)["prob"]
+    np.testing.assert_allclose(f[:4], np.bincount(labs.ravel(), minlength=4) / labs.size)   # coverage over all samples
+
+
+def test_same_template_same_features_in_every_fold(pkg, tmp_path, monkeypatch):
+    """With one template the features of a patient don't depend on the fold or run (T2 is in every job)."""
+    PT.plant(tmp_path, monkeypatch)
+    jobs, _, _ = C.job_api()
+    got = []
+    for jid in ("l0_microstates_lr_A_r0_f0", "l0_microstates_lr_C_r1_f3"):
+        sets = jobs.assemble(jobs.parse_job_id(jid), pkg)
+        feats, info = RL._sets_features("microstates_lr", sets, pkg, 0, None, lambda m: None)
+        got.append((list(sets["t2"].pids), feats["t2"], info["maps"]))
+    assert got[0][0] == got[1][0]
+    for p in C.PREFIXES:
+        np.testing.assert_array_equal(got[0][1][p], got[1][1][p])
+    assert got[0][2] == got[1][2]
+
+
 # --------------------------------------------------------------------------- one job end to end
-@pytest.mark.parametrize("model,run", [("spectral_lr", "A"), ("spectral_gbm", "B"), ("microstates_lr", "C")])
-def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
+@pytest.mark.parametrize("model,run", [("spectral_lr", "A"), ("spectral_gbm", "B"), ("microstates_lr", "C"),
+                                       ("microstates_koenig_lr", "A")])
+def test_job_end_to_end(pkg, tmp_path, monkeypatch, model, run):
+    _, sha = PT.plant(tmp_path / "tpl", monkeypatch)
+    monkeypatch.setattr(MS, "fit_fold_maps", lambda *a, **k: pytest.fail("per-fold map fit in a Level 0 job"))
     job_id = f"l0_{model}_{run}_r0_f2"
     out = RL.run_job(job_id, pkg, tmp_path / "results", cache_dir=tmp_path / "features", quiet=True)
     for f in ("results.json", "fold_metrics.csv", "oof_predictions.csv", "val_predictions.csv", "log.txt"):
@@ -244,8 +307,11 @@ def test_job_end_to_end(pkg, tmp_path, fast_ms, model, run):
     assert sorted(val.pid) == sorted(pd.read_csv(pkg / "splits" / "t1_r0_f2_val.csv").pid)
     assert val.label.dtype.kind == "i"
     if model == "microstates_lr":
-        assert res["feature_info"]["map_fit_patients"] == res["counts"]["fit"]["n"]
-        assert len(res["feature_info"]["koenig_match_r"]) == 4
+        assert res["feature_info"]["map_source"]["sha256"] == res["features"]["map_sha256"] == sha
+        assert res["features"]["maps"] == "study template"
+    if model == "microstates_koenig_lr":
+        assert res["features"]["maps"] == "Koenig 2002 (secondary)" and res["model_params"] == MS.LR_PARAMS
+        assert res["feature_info"]["map_source"]["labels"] == ["A", "B", "C", "D"]
     with pytest.raises(SystemExit):                       # rule 15: never overwritten
         RL.run_job(job_id, pkg, tmp_path / "results", quiet=True)
 

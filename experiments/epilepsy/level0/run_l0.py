@@ -2,7 +2,9 @@
 
     python -m experiments.epilepsy.level0.run_l0 --job l0_<model>_<run>_r<r>_f<f> [--data DIR] [--results DIR]
 
-model: spectral_lr | spectral_gbm | microstates_lr;  run: A | B | C;  r: 0-2;  f: 0-4.
+model: spectral_lr | spectral_gbm | microstates_lr | microstates_koenig_lr;  run: A | B | C;  r: 0-2;  f: 0-4.
+microstates_lr backfits the pinned study template, microstates_koenig_lr the Koenig 2002 maps (secondary); no map
+is fitted per fold (PC4/04, 5 Dec).
 
 Assembles the patients like PC3's jobs.py (the local stand-in in tests/_jobs_local.py until it exists), checks the
 split lock, fits on the fold's training patients, predicts the validation, T1, T2 and T3 patients, and writes
@@ -32,7 +34,8 @@ from experiments.epilepsy.level0 import common as C
 from experiments.epilepsy.level0 import microstate_lr as MS
 from experiments.epilepsy.level0 import spectral as SP
 
-L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr")
+L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr", "microstates_koenig_lr")
+MS_MODELS = tuple(MS.MAP_SOURCES)
 PRED_COLS = list(C.PREFIXES)
 
 
@@ -52,12 +55,9 @@ def _sets_features(model, sets, data, seed, cache_dir, log):
         info["n_features"] = SP.N_FEATURES
         feats = {k: {p: tab[p].loc[s.pids].to_numpy() for p in PRED_COLS} for k, s in sets.items()}
         return feats, info
-    t = time.time()
-    maps, gev, used, match = MS.fit_fold_maps(sets["fit"], seed)
-    info.update(map_fit_seconds=round(time.time() - t, 2), gev=round(float(gev), 4),
-                koenig_match_r=[round(float(v), 4) for v in match], map_order="Koenig 2002 A-D",
-                map_fit_patients=len(used), map_fit_set="fit (training patients of the fold only)")
-    assert set(used) == set(sets["fit"].pids)
+    maps, rec = MS.study_maps() if model == "microstates_lr" else MS.koenig_maps(sets["fit"])
+    info["map_source"] = rec                         # source, file name, SHA-256: no per-fold fit
+    log(f"maps: {rec['source']} ({str(rec['sha256'])[:12]})")
     t = time.time()
     feats = {}
     for k, s in sets.items():
@@ -71,7 +71,7 @@ def _sets_features(model, sets, data, seed, cache_dir, log):
 
 
 def make_model(model, seed):
-    return MS.make_model(model, seed) if model == "microstates_lr" else SP.make_model(model, seed)
+    return MS.make_model(model, seed) if model in MS_MODELS else SP.make_model(model, seed)
 
 
 def _pred_frame(test_name, s, feats, fitted):
@@ -122,7 +122,7 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
     oof.to_csv(out / "oof_predictions.csv", index=False)
     val.to_csv(out / "val_predictions.csv", index=False)
     fm.to_csv(out / "fold_metrics.csv", index=False)
-    params = (MS.LR_PARAMS if job["model"] == "microstates_lr" else
+    params = (MS.LR_PARAMS if job["model"] in MS_MODELS else
               SP.LR_PARAMS if job["model"] == "spectral_lr" else SP.GBM_PARAMS)
     commit = C.code_commit()
     res = {"job_id": job_id, "status": "done", **{k: job[k] for k in ("round", "model", "run", "repeat", "fold")},
@@ -132,8 +132,9 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
            "fold_seed": seed, "model_params": params,
            "features": ({"bands_hz": SP.BANDS, "coherence_pairs": SP.COH_PAIRS, "nperseg": SP.NPERSEG,
                          "hop": SP.HOP} if job["model"].startswith("spectral") else
-                        {"K": MS.K, "max_total_peaks": MS.MAX_TOTAL_PEAKS, "n_init": MS.N_INIT, "band": "x_ms 2-20 Hz",
-                         "map_order": "Koenig 2002 A-D (level0/koenig_template.py)"}),
+                        {"K": MS.K, "band": "x_ms 2-20 Hz", "maps": MS.MAP_SOURCES[job["model"]],
+                         "map_sha256": finfo["map_source"]["sha256"], "backfit": MS.BACKFIT_RULE,
+                         "n_features": len(MS.FEATURE_NAMES)}),
            "feature_info": finfo, "prefix_windows": C.PREFIXES, "counts": counts, "fit_seconds": fit_s,
            "code_commit": commit, "package": {"fingerprint": C.package_fingerprint(data),
                                                        "fake": C.is_fake(data), **lock},

@@ -1,12 +1,15 @@
-"""Level 0 microstates + logistic regression (PC4; ops prompt PC4/01, step 3).
+"""Level 0 microstates + logistic regression (PC4; ops prompts PC4/01 step 3, PC4/04).
+
+Maps (5 Dec, DECISIONS "Study template final", preregistration amendment 1):
+  - microstates_lr:        the ONE study template (study_template.json, SHA-256 pinned in
+                           study_template.TEMPLATE_SHA256), the same 4 maps in every fold, run and model: study_maps();
+  - microstates_koenig_lr: the Koenig 2002 A-D maps (secondary analysis): koenig_maps().
+  No map is fitted per fold any more. fit_fold_maps() below (per-fold fit, Koenig order; 3 Dec) is kept only for
+  tests and the record.
 
 Reuses experiments/microstates.py (the Alzheimer's study code) with its settings:
-  - GFP peaks of the 2-20 Hz band `x_ms`, at most MAX_TOTAL_PEAKS = 200,000 in total, the same number per
-    training patient (DECISIONS 3 Dec; replaces the 1500-per-patient cap of PC4/01), seeded;
-  - maps: Pycrostates modified k-means, K = 4, n_init = 20, max_iter = 300, polarity-invariant, fitted on the
-    pooled peaks of the fold's TRAINING patients only (never validation, T1 test, T2 or T3 patients), then put
-    in Koenig 2002 A-D order (koenig_template.py; the match |r| values are returned);
-  - backfitting: label = argmax |spatial correlation| with the 4 maps, no smoothing (min segment 0);
+  - backfitting labels EVERY sample of the 2-20 Hz band `x_ms` (no peak or sample dropped; amendment 1):
+    label = argmax |spatial correlation| with the 4 maps, no smoothing (min segment 0);
   - the 24 features of microstates.features(): coverage, mean duration, occurrence per state, 12 transitions;
   - LogisticRegression(C=0.5, class_weight="balanced") after StandardScaler, as in run_experiment.py.
 
@@ -14,6 +17,8 @@ The package holds 4-s windows, not one continuous recording. Windows whose start
 (start_s step 4 s) are joined into one continuous run; segments and transitions never cross a gap between runs.
 For a single run, features_runs() equals microstates.features() exactly (tested).
 """
+from pathlib import Path
+
 import numpy as np
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import make_pipeline
@@ -136,8 +141,40 @@ def _is_fake(root) -> bool:
         return False
 
 
+MAP_SOURCES = {"microstates_lr": "study template", "microstates_koenig_lr": "Koenig 2002 (secondary)"}
+
+
+def study_maps(path=None):
+    """THE map source of every map user from 5 Dec: the study template, SHA-256 pinned. A missing file or one with
+    another SHA-256 raises (the job stops). Returns (maps [4, 19] float64, record for results.json)."""
+    from experiments.epilepsy import study_template as ST
+    p = Path(path) if path else ST.default_path()
+    maps = ST.load_template(p, sha256=ST.TEMPLATE_SHA256)
+    return maps, {"source": MAP_SOURCES["microstates_lr"], "file": p.name, "sha256": ST.TEMPLATE_SHA256,
+                  "labels": ["1", "2", "3", "4"], "backfit": BACKFIT_RULE}
+
+
+def koenig_maps(fit_set=None):
+    """Koenig 2002 A-D maps (secondary analysis): the local copy (pinned source); the synthetic stand-in only for a
+    FAKE package without one. Returns (maps [4, 19], record for results.json)."""
+    import hashlib
+    from experiments.epilepsy.level0 import koenig_template as KT
+    try:
+        p = KT.default_path()
+        sha = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+    except RuntimeError:
+        p, sha = None, None
+    maps = _template_for(fit_set)
+    return maps, {"source": MAP_SOURCES["microstates_koenig_lr"], "file": p.name if sha else None,
+                  "sha256": sha if sha else "synthetic stand-in (fake package)",
+                  "labels": ["A", "B", "C", "D"], "backfit": BACKFIT_RULE}
+
+
+BACKFIT_RULE = "every sample of x_ms, argmax |r| with the 4 maps, no smoothing"
+
+
 def fit_fold_maps(train_set, seed, load=None, template=None):
-    """THE shared map function (shared/INTERFACES.md; DECISIONS 3 Dec). Maps from the GFP peaks of the
+    """TESTS AND RECORD ONLY since 5 Dec (jobs use study_maps / koenig_maps). The 3 Dec map function: maps from the GFP peaks of the
     training patients only: at most MAX_TOTAL_PEAKS peaks in total, equal per patient (pooled_peaks), Pycrostates
     modified k-means (K = 4, n_init = 20), then Koenig 2002 A-D order (order_to_template).
     Returns (maps [4, 19] in A-D order, GEV, pids used, match |r| [4]); callers that take out[0] or unpack
@@ -209,6 +246,7 @@ def patient_features(x_ms, start_s, maps) -> dict:
 
 
 def make_model(name="microstates_lr", seed=0):
-    if name != "microstates_lr":
+    """The same classifier for both map sources (microstates_lr, microstates_koenig_lr)."""
+    if name not in MAP_SOURCES:
         raise ValueError(name)
     return make_pipeline(StandardScaler(), LogisticRegression(**LR_PARAMS))
