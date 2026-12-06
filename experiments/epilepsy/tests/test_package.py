@@ -80,6 +80,72 @@ def test_verify_core_cli(fake_pkg, monkeypatch, capsys):
         PK.main()
 
 
+def _core_patch_world(fake_pkg, tmp_path):
+    """A patch for the fake package (one windows19 file replaced, one windows10 file deleted, one seizure/ file
+    replaced and one deleted; MANIFEST of the whole patched package) and a core-only copy (no seizure/)."""
+    import shutil
+    target = tmp_path / "target"                     # what the whole package looks like after the patch
+    shutil.copytree(fake_pkg, target)
+    rep = sorted((target / "windows19" / "tuep_epi").glob("*.npz"))[0]
+    dele = sorted((target / "windows10" / "nigeria").glob("*.npz"))[0]
+    s_rep, s_del = sorted((target / "seizure").glob("*.npz"))[:2]
+    patch = tmp_path / "patch"
+    for p in (rep, s_rep):
+        p.write_bytes(p.read_bytes() + b"patched")
+        dst = patch / p.relative_to(target)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p, dst)
+    gone = [d.relative_to(target).as_posix() for d in (dele, s_del)]
+    for d in (dele, s_del):
+        d.unlink()
+    PK.write_manifest(target)
+    shutil.copy2(target / "MANIFEST.sha256", patch / "MANIFEST.sha256")
+    (patch / PK.PATCH_DELETED).write_text("".join(f"{r}\n" for r in gone), newline="\n")
+    core = tmp_path / "core"
+    shutil.copytree(fake_pkg, core, ignore=shutil.ignore_patterns("seizure"))
+    return {"patch": patch, "core": core, "target": target, "rep": rep.relative_to(target).as_posix(),
+            "gone": gone, "s_rep": s_rep.relative_to(target).as_posix()}
+
+
+def test_apply_patch_core(fake_pkg, tmp_path):
+    """PC4/08 (moved from PC1, 5 Dec): a patch applied to a core-only package keeps it core-only and verifies with
+    the core set; without core=True the same package fails (seizure/ missing), as at PC4/06."""
+    import shutil
+    w = _core_patch_world(fake_pkg, tmp_path)
+    full_try = tmp_path / "core_full_mode"
+    shutil.copytree(w["core"], full_try)
+    probs = PK.apply_patch(full_try, w["patch"])
+    assert probs and all(p.startswith("missing: seizure/") for p in probs)
+    backup = tmp_path / "backup"
+    assert PK.apply_patch(w["core"], w["patch"], backup, core=True) == []
+    core = w["core"]
+    assert not (core / "seizure").exists()                                           # stays core-only
+    assert (core / w["rep"]).read_bytes() == (w["target"] / w["rep"]).read_bytes()   # replaced
+    assert not (core / w["gone"][0]).exists()                                        # deleted
+    assert (core / "MANIFEST.sha256").read_bytes() == (w["target"] / "MANIFEST.sha256").read_bytes()
+    assert (backup / w["rep"]).is_file() and (backup / w["gone"][0]).is_file()
+    assert not (backup / "seizure").exists()
+    assert PK.verify(core, core=True) == []
+    # the core verify still catches a bad core file in the patch
+    bad = tmp_path / "bad_patch"
+    shutil.copytree(w["patch"], bad)
+    (bad / w["rep"]).write_bytes(b"corrupt")
+    again = tmp_path / "core2"
+    shutil.copytree(fake_pkg, again, ignore=shutil.ignore_patterns("seizure"))
+    assert PK.apply_patch(again, bad, core=True) == [f"checksum differs: {w['rep']}"]
+
+
+def test_apply_patch_core_cli(fake_pkg, tmp_path, monkeypatch, capsys):
+    w = _core_patch_world(fake_pkg, tmp_path)
+    monkeypatch.setattr("sys.argv", ["package", "--apply-patch", str(w["patch"]), "--to", str(w["core"]), "--core"])
+    PK.main()
+    out = capsys.readouterr().out
+    assert out.startswith("patch applied, verify OK (core):") and "seizure/ entries skipped" in out
+    monkeypatch.setattr("sys.argv", ["package", "--core", "--to", str(w["core"])])
+    with pytest.raises(SystemExit):
+        PK.main()
+
+
 def _small_cohort(root):
     """10 TUEP patients (5 + 5), 1 TUSZ Y with a seizure, 1 TUAB normal train, 1 eval, 1 stage 1 only, 1 external."""
     rows, recs = [], []

@@ -10,7 +10,8 @@ import os
 import numpy as np
 import pandas as pd
 
-DEFAULTS = {"pool": "mean", "max_epochs": 4, "lr": 0.1, "batch": 64, "draws": 8}
+DEFAULTS = {"pool": "attention", "max_epochs": 4,   # pool as train.DEFAULTS (PC4/08); the stub itself ignores it
+ "lr": 0.1, "batch": 64, "draws": 8}
 SEEN_BY_MAPS = []
 
 

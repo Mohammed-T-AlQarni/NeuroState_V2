@@ -14,8 +14,9 @@ Training (ops repo shared/PLAN.md, *Model ladder*; NeuroState_V2 experiments/run
   - pretrained arm: encoder loaded from cfg["init_ckpt"], new head; head only for head_epochs at head_lr (encoder
     frozen and in eval mode, so its batch-norm statistics don't move either), then the whole network at
     finetune_lr with the same schedule and early stopping.
-  - pool "mean": window mode (sampler.window_epoch), cross-entropy on windows, patient = mean window probability.
-    pool "attention": bag mode (sampler.bag_epoch), cross-entropy on patients through gated attention.
+  - pool "attention" (the default, as preregistered; DECISIONS 6 Dec, PC4/08): bag mode (sampler.bag_epoch),
+    cross-entropy on patients through gated attention. pool "mean" only when a cfg asks for it explicitly: window
+    mode (sampler.window_epoch), cross-entropy on windows, patient = mean window probability.
   - class-weighted cross-entropy as a back-up (weights from the epoch's draws; 1 / 1 when balanced, as planned).
   - augmentation as run_experiment.py: amplitude x U(0.9, 1.1) per window plus N(0, 2.5 uV) noise, on x only.
   - foundation model (labram / cbramod, PC5's models/foundation.py; 3 Dec decisions): same recipe as the
@@ -52,8 +53,9 @@ WINDOWS_PER_MINUTE = 15  # 4-s windows
 FM_IN_UV = 1.0
 
 DEFAULTS = {
-    # shared/INTERFACES.md cfg keys
-    "pool": "mean", "arm": "scratch", "init_ckpt": None,
+    # shared/INTERFACES.md cfg keys. pool: gated attention, as preregistered (DECISIONS 6 Dec: the screening jobs at
+    # faf2ac7 trained with "mean" from here by mistake; "mean" stays available only when a cfg asks for it)
+    "pool": "attention", "arm": "scratch", "init_ckpt": None,
     "lr": 1e-3, "head_lr": 1e-3, "finetune_lr": 1e-4, "head_epochs": 5, "max_epochs": 40, "patience": 8,
     "batch": 64, "weight_decay": 1e-3, "dropout": 0.5, "seed": 0, "device": "cuda", "amp": False,
     # PC2 settings (defaults chosen in PC2/01; see the checkpoint)

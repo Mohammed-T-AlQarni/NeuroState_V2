@@ -148,6 +148,64 @@ def test_same_rerun_id_twice_is_a_duplicate(world, copy):
     assert m.entries[jid].id == jid + "_rerun1"
 
 
+def _pool_of(m):
+    return sorted(p.what for p in m.problems if p.check == "pool")
+
+
+def test_clean_merge_jobs_record_attention(world):
+    """PC4/08: run_job records the pool in results.json; the default is attention."""
+    pools = {json.loads(f.read_text())["cfg"]["pool"] for f in world["res"]["PCa"].glob("scr_*/results.json")}
+    assert pools == {"attention"}
+
+
+def test_pool_guard_mean_or_missing(world, copy, tmp_path):
+    """PC4/08 (DECISIONS 6 Dec): a deep Study 1 job with cfg.pool "mean", or with no cfg.pool, is a problem, listed
+    by job ID; the report names it and holds no score."""
+    mean, none = "scr_eegnet_A_r0_f0_s0_scratch", "scr_hybrid_B_r0_f1_s1_scratch"
+    _edit(copy["PCa"] / mean / "results.json", lambda r: r["cfg"].update(pool="mean"))
+    _edit(copy["PCb"] / none / "results.json", lambda r: r["cfg"].pop("pool"))
+    m = _merge(world, copy)
+    assert _pool_of(m) == sorted([mean, none]) and _checks(m) == {"pool"}
+    detail = {p.what: p.detail for p in m.problems}
+    assert "'mean'" in detail[mean] and "no cfg.pool" in detail[none]
+    rep = MG.write_report(m, tmp_path / "rep").read_text(encoding="utf-8")
+    assert f"| pool | {mean} |" in rep and f"| pool | {none} |" in rep
+    assert json.loads((tmp_path / "rep" / "merge_report.json").read_text())["problem_counts"] == {"pool": 2}
+
+
+def test_pool_guard_superseded_mean_original_is_not_a_problem(world, copy):
+    """The mean-pool original next to its attention _rerun1 (the 6 Dec rerun) is superseded, not a problem; a mean
+    _rerun1 over an attention original is."""
+    jid, jid2 = "scr_eegnet_A_r0_f0_s0_scratch", "scr_hybrid_A_r0_f0_s1_scratch"
+    shutil.copytree(copy["PCa"] / jid, copy["PCa"] / (jid + "_rerun1"))
+    _edit(copy["PCa"] / jid / "results.json", lambda r: r["cfg"].update(pool="mean"))
+    shutil.copytree(copy["PCa"] / jid2, copy["PCa"] / (jid2 + "_rerun1"))
+    _edit(copy["PCa"] / (jid2 + "_rerun1") / "results.json", lambda r: r["cfg"].update(pool="mean"))
+    m = _merge(world, copy)
+    assert _pool_of(m) == [jid2 + "_rerun1"] and _checks(m) == {"pool"}
+    assert {"job": jid, "used": jid + "_rerun1", "superseded": jid} in m.superseded
+
+
+def test_pool_guard_level0_not_checked(world, copy):
+    """Level 0 has no pooling: no cfg.pool needed."""
+    jid = "l0_microstates_lr_A_r0_f0"
+    _edit(copy["PC4"] / jid / "results.json", lambda r: (r.get("cfg") or {}).pop("pool", None))
+    assert _merge(world, copy).problems == []
+
+
+def test_pool_guard_study2(world, copy):
+    """Study 2 folders are not merged, but their latest runs get the pool check too."""
+    src = copy["PCa"] / "scr_eegnet_A_r0_f0_s0_scratch"
+    s2a, s2b = "s2scr_labram_ms_A_r0_f0_s0_scratch", "s2scr_labram_A_r0_f0_s0_pre"
+    for name in (s2a, s2b, s2b + "_rerun1"):
+        shutil.copytree(src, copy["PCa"] / name)
+    _edit(copy["PCa"] / s2a / "results.json", lambda r: r["cfg"].update(pool="mean"))
+    _edit(copy["PCa"] / s2b / "results.json", lambda r: r["cfg"].update(pool="mean"))   # superseded by _rerun1
+    m = _merge(world, copy)
+    assert _pool_of(m) == [s2a] and _checks(m) == {"pool"}
+    assert sorted(m.study2) == sorted([s2a, s2b, s2b + "_rerun1"]) and len(m.entries) == len(world["list"])
+
+
 def test_lock_mismatch(world, copy):
     jid = "scr_hybrid_A_r0_f0_s0_scratch"
     _edit(copy["PCa"] / jid / "results.json", lambda r: r.update(split_lock_sha256="0" * 64))

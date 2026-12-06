@@ -48,7 +48,8 @@ PROB_COLS = ["prob"] + [f"prob_{m}m" for m in FIRST_MINUTES]
 OOF_COLS = ["pid", "test", "label"] + PROB_COLS
 TRAIN_MODULE = "experiments.epilepsy.train"
 REPO = Path(__file__).resolve().parents[2]
-# cfg keys of shared/INTERFACES.md, used when train.DEFAULTS is missing
+# cfg keys of shared/INTERFACES.md, used when train.DEFAULTS is missing. pool: gated attention, as in train.DEFAULTS
+# (DECISIONS 6 Dec, PC4/08); "mean" only when a job asks for it (--cfg pool=mean)
 FALLBACK_CFG = {"pool": "attention", "lr": 1e-3, "head_lr": 1e-3, "finetune_lr": 1e-4, "head_epochs": 5,
                 "max_epochs": 40, "patience": 8, "batch": 64, "weight_decay": 1e-3, "dropout": 0.5}
 
@@ -306,6 +307,17 @@ def build_cfg(job, train, device, overrides=None, maps=None) -> dict:
     return cfg
 
 
+def cfg_record(cfg, maps_rec, fitted=None) -> dict:
+    """results.json "cfg": the settings handed to fit (maps as their record). "pool" is the pool the fitted model
+    actually used when the train module reports it (train.Fitted.cfg), else the one asked for; merge.py flags every
+    deep job whose pool is not "attention" (DECISIONS 6 Dec, PC4/08)."""
+    rec = {k: (v if k != "maps" else maps_rec) for k, v in cfg.items()}
+    used = getattr(fitted, "cfg", None)
+    if isinstance(used, dict) and "pool" in used:
+        rec["pool"] = used["pool"]
+    return rec
+
+
 def set_determinism(seed):
     import random
     import torch
@@ -411,7 +423,7 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
                "run": job.run, "repeat": job.repeat, "fold": job.fold, "seed": job.seed, "arm": job.arm,
                "unit": job.unit, "seeds": {"fold_seed": job.fold_seed, "net_seed": job.net_seed,
                                            "rule": "fold seed 100*r+f; network seed fold seed + 1000*k"},
-               "cfg": {k: (v if k != "maps" else maps_rec) for k, v in cfg.items()}, "maps": maps_rec,
+               "cfg": cfg_record(cfg, maps_rec, fitted), "maps": maps_rec,
                "train_module": train_module, "code": code_commit(), "machine": machine or socket.gethostname(),
                "environment": environment(), "split_lock_sha256": pkg.lock_sha, "package": pkg.info(),
                "counts": asm.counts(), "fit_without_windows": asm.extra.get("fit_without_windows", 0),

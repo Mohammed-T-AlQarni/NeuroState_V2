@@ -22,6 +22,9 @@ side_variables.csv gives per patient: raw recorded minutes, number of recordings
 Verify a copied package (every PC, after unpacking the Drive archives):
     python -m experiments.epilepsy.package --verify <folder>
     python -m experiments.epilepsy.package --verify <folder> --core     # only package_core_<date>.7z unpacked (PC4)
+Apply a patch (package_patch_<group>_<date>, unpacked), then verify:
+    python -m experiments.epilepsy.package --apply-patch <patch> --to <folder> [--backup <folder>] [--core]
+    (--core: a core-only package; seizure/ files of the patch skipped, core verify; PC4/08)
 """
 from __future__ import annotations
 
@@ -450,9 +453,11 @@ def make_patch(package, stage, patch, group, info=None) -> dict:
                 files_deleted=len(deleted), manifest_files=len(man), manifest_sha256=sha256(patch / "MANIFEST.sha256"))
 
 
-def apply_patch(package, patch, backup=None) -> list[str]:
+def apply_patch(package, patch, backup=None, core=False) -> list[str]:
     """Copy a make_patch folder over a package (deleting the files in PATCH_DELETED.txt), then verify the result
     against the patch's MANIFEST.sha256. backup: folder that first receives a copy of every file replaced or deleted.
+    core=True (a core-only package, PC4; moved from PC1, 5 Dec / PC4/08): seizure/ files of the patch are neither
+    copied nor deleted, so the package stays core-only, and the result is verified with verify(core=True).
     Returns verify()'s problems (empty = the patched package matches)."""
     import shutil
     import stat
@@ -460,6 +465,9 @@ def apply_patch(package, patch, backup=None) -> list[str]:
     rels = [p.relative_to(patch).as_posix() for p in patch.rglob("*") if p.is_file() and p.name != PATCH_DELETED]
     dl = patch / PATCH_DELETED
     deleted = [r for r in dl.read_text().splitlines() if r.strip()] if dl.is_file() else []
+    if core:
+        rels = [r for r in rels if not r.startswith(CORE_SKIP)]
+        deleted = [r for r in deleted if not r.startswith(CORE_SKIP)]
     if backup:
         backup = Path(backup)
         for rel in rels + deleted:
@@ -479,7 +487,7 @@ def apply_patch(package, patch, backup=None) -> list[str]:
         if p.exists():
             os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
             p.unlink()
-    return verify(package)
+    return verify(package, core=core)
 
 
 def run(root, out, work, settings: P.Settings, groups=ALL_GROUPS, workers=None, expect=False,
@@ -549,7 +557,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--verify", metavar="FOLDER", help="check a copied package against its MANIFEST.sha256")
     ap.add_argument("--core", action="store_true",
-                    help="with --verify: check only the core set (every manifest entry except seizure/)")
+                    help="with --verify: check only the core set (every manifest entry except seizure/); with "
+                         "--apply-patch: a core-only package (seizure/ files of the patch skipped, core verify)")
     ap.add_argument("--root", default=r"G:\NeuroState")
     ap.add_argument("--out", help="new, empty package folder (NS_DATA)")
     ap.add_argument("--work", help="local working folder (cohort, recordings, conflicts)")
@@ -582,18 +591,24 @@ def main():
     ap.add_argument("--to", metavar="FOLDER", help="with --apply-patch: the package folder (NS_DATA)")
     ap.add_argument("--backup", metavar="FOLDER", help="with --apply-patch: copy replaced / deleted files here first")
     a = ap.parse_args()
-    if a.core and not a.verify:
-        ap.error("--core only goes with --verify")
+    if a.core and not (a.verify or a.apply_patch):
+        ap.error("--core only goes with --verify or --apply-patch")
     if a.apply_patch:
         if not a.to:
             ap.error("--apply-patch needs --to")
-        probs = apply_patch(a.to, a.apply_patch, a.backup)
+        probs = apply_patch(a.to, a.apply_patch, a.backup, core=a.core)
         if probs:
-            print(f"PATCH APPLIED, VERIFY FAILED: {len(probs)} problem(s)")
+            print(f"PATCH APPLIED, VERIFY FAILED: {len(probs)} problem(s){' (core set)' if a.core else ''}")
             for p in probs[:50]:
                 print("  " + p)
             sys.exit(1)
-        print(f"patch applied, verify OK: {len(read_manifest(a.to))} files match MANIFEST.sha256")
+        n = len(read_manifest(a.to))
+        if a.core:
+            skipped = core_skipped(a.to)
+            print(f"patch applied, verify OK (core): {n - skipped} files match MANIFEST.sha256; "
+                  f"{skipped} {CORE_SKIP} entries skipped")
+        else:
+            print(f"patch applied, verify OK: {n} files match MANIFEST.sha256")
         return
     if a.verify:
         probs = verify(a.verify, core=a.core)

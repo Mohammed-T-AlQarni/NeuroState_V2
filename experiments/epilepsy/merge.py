@@ -11,7 +11,11 @@ PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.m
     duplicate      the same job ID is present twice (two folders with one name, e.g. in two results folders)
     (not a problem) an original or earlier _rerun<k> next to a later _rerun<k>: the latest run is used and the
                    earlier ones are listed under "superseded" in the report (DECISIONS 5 Dec; PC4/05)
-    (not a problem) Study 2 folders (s2scr_ / s2conf_, 6 Dec) are never merged with Study 1: only counted
+    (not a problem) Study 2 folders (s2scr_ / s2conf_, 6 Dec) are never merged with Study 1: only counted (but
+                   their latest runs get the pool check below)
+    pool           a deep job of Study 1 (scr_, conf_, t4_) or Study 2 (s2scr_, s2conf_) whose results.json has
+                   cfg.pool other than "attention", or no cfg.pool (DECISIONS 6 Dec, PC4/08). Only the run used is
+                   checked: an original superseded by its _rerun<k> is not a problem. Listed by job ID, no scores.
     unexpected     a finished job that jobs.csv does not list
     lock           split-lock hash differs from the other jobs (or is not recorded)
     machine        the versions of one unit (fold x repeat x seed, rule 11) come from more than one machine
@@ -56,6 +60,9 @@ LEVEL = dict(J.LEVEL, **{FUSION_MODEL: 2})
 TEST_ORDER = ("val", "T1", "T2", "T3", "T4")
 SCREEN_METRICS = ("auc", "bal_acc", "sens_at_90spec", "brier")
 ANALYSIS_ROUNDS = ("scr", "conf")
+# preregistered patient pooling of every deep model (Study 1 and Study 2; DECISIONS 6 Dec, PC4/08)
+POOL_REQUIRED = "attention"
+POOL_ROUNDS = ANALYSIS_ROUNDS + ("t4",) + J.S2_ROUNDS
 
 
 # ------------------------------------------------------------------------------------------------ entries
@@ -186,7 +193,7 @@ def merge(folders, jobs_csv, final=False) -> Merge:
     expected = read_expected(jobs_csv)
     exp_ids = set(expected.job_id)
     m = Merge(expected=expected, entries={}, final=final)
-    seen = {}
+    seen, seen_s2 = {}, {}
     for name, folder in find_jobs(folders):
         try:
             job = J.parse_job_id(name)
@@ -195,19 +202,24 @@ def merge(folders, jobs_csv, final=False) -> Merge:
             continue
         if job.round in J.S2_ROUNDS:                   # Study 2 has its own merge (6 Dec): ignored, only counted
             m.study2.append(name)
+            seen_s2.setdefault(_base(job), []).append((job, folder))
             continue
         seen.setdefault(_base(job), []).append((job, folder))
+    for base, found in sorted(seen_s2.items()):        # Study 2: only the pool check, on the run that counts
+        job, folder = _latest(found)
+        _check_pool(m, job, json.loads((folder / "results.json").read_text(encoding="utf-8")))
     for base, found in sorted(seen.items()):
         ids = [j.id for j, _ in found]
         if len(set(ids)) < len(ids):
             m.problem("duplicate", base, f"present {len(found)} times: " + "; ".join(str(f) for _, f in found))
         # the latest run of each job is used (DECISIONS 5 Dec); earlier runs are listed, not merged
-        job, folder = max(found, key=lambda jf: (int(jf[0].rerun[5:]) if jf[0].rerun else 0, str(jf[1])))
+        job, folder = _latest(found)
         for old in sorted({i for i in ids if i != job.id}):
             m.superseded.append({"job": base, "used": job.id, "superseded": old})
         if job.round == "s1":
             continue                                   # stage 1 checkpoints are not merged
         res = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+        _check_pool(m, job, res)
         if base not in exp_ids:
             m.problem("unexpected", base, "finished but not in jobs.csv")
         e = _entry(job, folder, res)
@@ -219,6 +231,26 @@ def merge(folders, jobs_csv, final=False) -> Merge:
     _check_units(m)
     _check_t4(m)
     return m
+
+
+def _latest(found):
+    """(job, folder) of the latest run among one job's folders: the highest _rerun<k> (original = 0)."""
+    return max(found, key=lambda jf: (int(jf[0].rerun[5:]) if jf[0].rerun else 0, str(jf[1])))
+
+
+def _pool(res):
+    return (res.get("cfg") or {}).get("pool")
+
+
+def _check_pool(m: Merge, job: J.Job, res: dict):
+    """Deep Study 1 / Study 2 jobs must have trained with gated attention pooling (DECISIONS 6 Dec, PC4/08)."""
+    if job.round not in POOL_ROUNDS or J.LEVEL.get(job.model, 0) < 1:
+        return
+    pool = _pool(res)
+    if pool is None:
+        m.problem("pool", job.id, f"no cfg.pool recorded (must be {POOL_REQUIRED})")
+    elif pool != POOL_REQUIRED:
+        m.problem("pool", job.id, f"cfg.pool is {pool!r}, not {POOL_REQUIRED}")
 
 
 def _check_labels(m: Merge, e: Entry):
