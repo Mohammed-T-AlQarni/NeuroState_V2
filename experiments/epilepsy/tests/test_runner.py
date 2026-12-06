@@ -520,6 +520,66 @@ def test_stage1_job_from_the_command_line(pkg, tmp_path):
     assert json.loads((tmp_path / "cli" / "s1_eegnet_s0" / "results.json").read_text())["status"] == "done"
 
 
+# ------------------------------------------------------------------ foundation weights in results.json (5 Dec)
+
+FM_CFG = ["--cfg", "max_epochs=1", "--cfg", "head_epochs=1", "--cfg", "patience=99", "--cfg", "batch=16"]
+
+
+def _labram_weights_ok():
+    try:
+        from experiments.epilepsy.models import foundation as F
+        p = F.weights_path("labram")
+        return p.is_file() and F.sha256_file(p) == F.WEIGHTS["labram"]["sha256"]
+    except Exception:
+        return False
+
+
+def _fm_job(pkg, tmp_path, jid, extra_env=None):
+    env = {"NS_FM_WEIGHTS": os.environ.get("NS_FM_WEIGHTS") or str(
+        Path(os.environ.get("NS_WORKSPACE", tmp_path)) / "epilepsy" / "foundation_weights")}
+    env.update(extra_env or {})
+    r = cli(["--job", jid, "--data", str(pkg), "--results", str(tmp_path / "res"), *FM_CFG], tmp_path, **env)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    return json.loads((tmp_path / "res" / jid / "results.json").read_text())
+
+
+def test_non_foundation_job_records_foundation_null(pkg, tmp_path):
+    assert R.run_one("scr_eegnet_A_r0_f2_s0_scratch", pkg, tmp_path / "res", "_runner_stub", quiet=True) == "done"
+    res = json.loads((tmp_path / "res" / "scr_eegnet_A_r0_f2_s0_scratch" / "results.json").read_text())
+    assert "foundation" in res and res["foundation"] is None
+
+
+def test_rand_arm_records_not_pretrained(pkg, tmp_path):
+    f = _fm_job(pkg, tmp_path, "scr_labram_A_r0_f0_s0_rand")["foundation"]
+    assert f["pretrained"] is False and f["weights_sha256"] is None and f["arm"] == "rand"
+    assert f["in_uv"] == 1.0 and f["stage1_checkpoint"] is None
+
+
+@pytest.mark.skipif(not _labram_weights_ok(), reason="LaBraM weights not on this PC")
+def test_scratch_arm_records_the_published_weights(pkg, tmp_path):
+    from experiments.epilepsy.models import foundation as F
+    f = _fm_job(pkg, tmp_path, "scr_labram_A_r0_f1_s0_scratch")["foundation"]
+    assert f["pretrained"] is True and f["weights_file"] == F.WEIGHTS["labram"]["file"]
+    assert f["weights_sha256"] == F.WEIGHTS["labram"]["sha256"] and f["stage1_checkpoint"] is None
+
+
+def test_pre_arm_records_the_stage1_checkpoint(pkg, tmp_path):
+    import torch
+    from experiments.epilepsy import stage1 as S
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    # a stage 1 LaBraM checkpoint in stage1.save_checkpoint's format (random start: no published weights needed)
+    m = S.make_model("labram", fm_pretrained=False)
+    start = S.start_weights("labram", m, S.net_seed(0))
+    torch.save({"model": m.state_dict(), "maps": None, "info": {"model": "labram", "start_weights": start}},
+               ckpt / "s1_labram_s0.pt")
+    f = _fm_job(pkg, tmp_path, "scr_labram_A_r0_f3_s0_pre", {"NS_CKPT": str(ckpt)})["foundation"]
+    s1 = f["stage1_checkpoint"]
+    assert s1["file"] == "s1_labram_s0.pt" and s1["sha256"] == J.sha256(ckpt / "s1_labram_s0.pt")
+    assert s1["start_weights"] == json.loads(json.dumps(start, default=str))
+    assert f["pretrained"] is False                     # the pre arm starts from stage 1, not the published weights
+
+
 # ------------------------------------------------------------------ commit without git on the PATH (4 Dec)
 
 def test_code_commit_without_git_reads_dot_git(monkeypatch):

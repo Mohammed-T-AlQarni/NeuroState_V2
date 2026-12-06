@@ -318,6 +318,28 @@ def set_determinism(seed):
     torch.manual_seed(seed)
 
 
+def foundation_record(job, fitted, cfg):
+    """Which weights a foundation-model job used (DECISIONS 5 Dec, item 6): None for models without
+    `pretrained_info` (PC5's wrapper sets it on LaBraM / CBraMod). For the pre arm, also the stage 1 checkpoint's
+    own SHA-256 and the start weights stage1.py recorded in it (PC1/12a)."""
+    model = getattr(fitted, "model", None)
+    if model is None or not hasattr(model, "pretrained_info"):
+        return None
+    info = model.pretrained_info
+    mcfg = getattr(model, "config", None) or {}
+    rec = {"model": job.model, "arm": job.arm, "pretrained": info is not None,
+           "weights_file": (info or {}).get("file"), "weights_sha256": (info or {}).get("sha256"),
+           "in_uv": mcfg.get("in_uv"), "pretrained_info": info, "stage1_checkpoint": None}
+    if job.arm == "pre" and cfg.get("init_ckpt"):
+        import torch
+        path = Path(cfg["init_ckpt"])
+        ck = torch.load(path, map_location="cpu", weights_only=True)
+        info1 = ck.get("info") if isinstance(ck, dict) else None
+        rec["stage1_checkpoint"] = {"file": path.name, "sha256": J.sha256(path),
+                                    "start_weights": (info1 or {}).get("start_weights")}
+    return json.loads(json.dumps(rec, default=str))
+
+
 def check_runnable(job):
     if job.round == "l0":
         raise Refused("Level 0 jobs are run by PC4's level0/run_l0.py, not here")
@@ -397,7 +419,7 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
                "read_mode": asm.fit.read_mode, "coalesce_gap": asm.fit.coalesce_gap,
                "read_stats": read_stats, "started": started, "finished": now(),
                "minutes": round((time.time() - t0) / 60, 3), "fit_minutes": round(fit_min, 3),
-               "resumed": resumed}
+               "resumed": resumed, "foundation": foundation_record(job, fitted, cfg)}
         write_json_atomic(out / "results.json", res)              # written last: marks the job finished
         log(f"done in {res['minutes']:.2f} min")
         return "done"
