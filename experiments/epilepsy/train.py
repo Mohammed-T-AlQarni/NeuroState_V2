@@ -19,7 +19,8 @@ Training (ops repo shared/PLAN.md, *Model ladder*; NeuroState_V2 experiments/run
   - class-weighted cross-entropy as a back-up (weights from the epoch's draws; 1 / 1 when balanced, as planned).
   - augmentation as run_experiment.py: amplitude x U(0.9, 1.1) per window plus N(0, 2.5 uV) noise, on x only.
   - foundation model (labram / cbramod, PC5's models/foundation.py; 3 Dec decisions): same recipe as the
-    pretrained arm in every arm (new head at head_lr for head_epochs, then the whole network at finetune_lr):
+    pretrained arm in every arm (new head at head_lr for head_epochs, then the whole network at finetune_lr;
+    labram_ms, Study 2: its new microstate branch trains with the head in the head-only epochs):
     arm "scratch" starts from the published weights, "pre" from the stage 1 checkpoint, "rand" (screening control
     only) from random initialisation. Input: x in microvolts (in_uv = FM_IN_UV); 32-bit unless cfg["amp"].
   - full 32-bit (TF32 off), cudnn.deterministic = True, benchmark = False, seeds from cfg["seed"]; cfg["amp"] =
@@ -41,7 +42,7 @@ import torch.nn as nn
 from sklearn.metrics import roc_auc_score
 
 from . import sampler
-from .models import FOUNDATION, NEEDS_MAPS, AttentionPool, build_model, pool
+from .models import FOUNDATION, FOUNDATION_RECIPE, NEEDS_MAPS, AttentionPool, build_model, pool  # noqa: F401
 
 WINDOWS_PER_MINUTE = 15  # 4-s windows
 
@@ -239,8 +240,18 @@ def _encoder_params(model):
     return [p for p in model.parameters() if id(p) not in head]
 
 
+def _new_modules(model):
+    """Modules that are new at fine-tuning besides the head (labram_ms: its microstate branch; PC4/07, 6 Dec).
+    They are trained with the head in the head-only epochs. Empty for every other model."""
+    return list(getattr(model, "new_modules", lambda: [])())
+
+
+def _new_params(model):
+    return [p for m in _new_modules(model) for p in m.parameters()]
+
+
 def _head_params(model, attn):
-    return list(attn.parameters()) if attn is not None else list(model.head.parameters())
+    return (list(attn.parameters()) if attn is not None else list(model.head.parameters())) + _new_params(model)
 
 
 def _train_params(model, attn):
@@ -249,7 +260,7 @@ def _train_params(model, attn):
 
 
 def _set_frozen(model, frozen):
-    head = set(id(p) for p in model.head.parameters())
+    head = set(id(p) for p in list(model.head.parameters()) + _new_params(model))
     for p in model.parameters():
         if id(p) not in head:
             p.requires_grad_(not frozen)
@@ -338,9 +349,9 @@ def _epoch_bag(model, attn, opt, train, pids, labels, n_win, bands, cfg, device,
 
 def _freeze_eval(model):
     """Head-only phase: everything except the head in eval mode (batch-norm statistics and dropout fixed)."""
-    head = model.head
+    fresh = [mm for top in [model.head] + _new_modules(model) for mm in top.modules()]
     for m in model.modules():
-        if m is not model and m is not head and not any(m is h for h in head.modules()):
+        if m is not model and not any(m is h for h in fresh):
             m.eval()
 
 
@@ -379,7 +390,7 @@ def fit(model_name, train, val, cfg, progress=None):
     pids = list(train.pids)
     labels = np.asarray(train.labels, dtype=np.int64)
     n_chans, n_times = _shape(train, pids[0], "x" if model_name != "seqcnn" else "x_ms")
-    foundation = model_name in FOUNDATION
+    foundation = model_name in FOUNDATION_RECIPE
     if cfg["arm"] == "rand" and not foundation:
         raise ValueError("arm 'rand' exists only for the foundation model")
     if foundation:   # published weights only for the scratch arm; pre loads its stage 1 encoder below; rand stays random
@@ -392,7 +403,8 @@ def fit(model_name, train, val, cfg, progress=None):
             raise ValueError(f"{model_name} needs cfg['maps'] (the fold's training-patient microstate maps)")
         model.set_maps(cfg["maps"])
     if cfg["arm"] == "pre":
-        load_encoder(model, cfg["init_ckpt"])
+        # labram_ms: the LaBraM stage 1 checkpoint goes into its backbone (stage1_module); other models: the model
+        load_encoder(getattr(model, "stage1_module", model), cfg["init_ckpt"])
     model.to(device)
     attn = AttentionPool(model.embed_dim, cfg["attn_hidden"]).to(device) if cfg["pool"] == "attention" else None
     bands = model.inputs

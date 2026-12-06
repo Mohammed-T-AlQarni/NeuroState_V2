@@ -518,6 +518,112 @@ def build_model(name: str, n_chans: int = 19, n_times: int = 512, n_classes: int
     return model
 
 
+# --------------------------------------------------------------------------------------------- LaBraM-MS (Study 2)
+# Added by PC4 (ops prompt PC4/07, one-off ownership exception, 6 Dec); the wrapper above is unchanged.
+MS_N_FEATURES = 24          # coverage, mean duration, occurrence of maps 1-4; 12 transition probabilities
+MS_HIDDEN = 32
+
+
+class LabramMS(nn.Module):
+    """Study 2 model `labram_ms` (draft preregistration, *Model: LaBraM-MS*): LaBraM with a microstate branch joined
+    per window, before patient pooling.
+
+      EEG branch:        PC5's LaBraM wrapper (`build_model("labram")`), its window embedding (200 values), i.e. what
+                         LaBraM passes to its output layer in Study 1. Its own head is not used (Identity).
+      microstate branch: the window's x_ms is backfitted to the 4 study-template maps (`set_maps`; jobs load them
+                         with the pinned SHA-256): every sample gets the map with the highest |r|, polarity ignored,
+                         no smoothing (PC4's level0.microstate_lr.window_labels); the 24 window features of
+                         level0.microstate_lr.features_runs; then LayerNorm(24), Linear(24 -> 32), GELU.
+      join:              concatenation per window -> embedding of 232 values; `head` (window mode) or PC2's gated
+                         attention pool (attention mode) gives the patient probability, as for every model.
+
+    The features are not differentiable (labels are an argmax) and are computed on the CPU in float64.
+    Fine-tuning: `new_modules()` (the microstate branch) is trained with the new output layer in the head-only
+    epochs, then with the whole network (train.py). The pre arm loads the LaBraM stage 1 checkpoint into
+    `stage1_module` (the backbone); the head and the microstate branch start fresh."""
+
+    inputs = ("x", "x_ms")
+
+    def __init__(self, fm: FoundationModel, n_classes: int = 2):
+        super().__init__()
+        if fm.name != "labram":
+            raise ValueError("labram_ms is built on the labram wrapper")
+        self.name = "labram_ms"
+        self.fm = fm
+        self.fm.head = nn.Identity()                     # the window head of labram_ms is `self.head`
+        self.ms = nn.Sequential(nn.LayerNorm(MS_N_FEATURES), nn.Linear(MS_N_FEATURES, MS_HIDDEN), nn.GELU())
+        self.embed_dim = fm.embed_dim + MS_HIDDEN
+        self.head = nn.Linear(self.embed_dim, n_classes)
+        self.n_chans, self.n_times, self.n_classes = fm.n_chans, fm.n_times, n_classes
+        self.register_buffer("maps", torch.zeros(4, fm.n_chans))
+        self.maps_set = False
+
+    # maps: the study template, [4, n_chans]; saved with the model, never trained
+    def set_maps(self, maps):
+        maps = torch.as_tensor(np.asarray(maps, dtype=np.float32))
+        if maps.shape != self.maps.shape:
+            raise ValueError(f"maps must be {tuple(self.maps.shape)}, got {tuple(maps.shape)}")
+        self.maps.copy_(maps.to(self.maps.device))
+        self.maps_set = True
+        return self
+
+    @property
+    def stage1_module(self):
+        return self.fm
+
+    @property
+    def pretrained_info(self):
+        return self.fm.pretrained_info
+
+    @property
+    def amp(self):
+        return self.fm.amp
+
+    @property
+    def precision(self) -> str:
+        return self.fm.precision
+
+    @property
+    def config(self) -> dict:
+        return dict(self.fm.config, model="labram_ms", embed_dim=self.embed_dim, microstate_branch={
+            "features": MS_N_FEATURES, "hidden": MS_HIDDEN, "layers": "LayerNorm, Linear, GELU",
+            "backfit": "every sample of x_ms, argmax |r| with the 4 study-template maps, polarity ignored, no smoothing",
+            "feature_function": "level0.microstate_lr.window_labels + features_runs (one run per window)"})
+
+    def new_modules(self):
+        """Modules that are new at fine-tuning besides the head (trained in the head-only epochs too)."""
+        return [self.ms]
+
+    def ms_features(self, x_ms):
+        """x_ms [B, C, T] -> [B, 24] float32 on x_ms's device (PC4's Level 0 functions, one window = one run)."""
+        if not self.maps_set:
+            raise RuntimeError("call set_maps(maps) with the study template first")
+        from experiments.epilepsy.level0 import microstate_lr as MSL
+        a = x_ms.detach().float().cpu().numpy().astype(np.float64)
+        maps = self.maps.detach().cpu().numpy().astype(np.float64)
+        f = np.stack([MSL.features_runs([lab]) for lab in MSL.window_labels(a, maps)]) if len(a) else \
+            np.zeros((0, MS_N_FEATURES))
+        return torch.as_tensor(f, dtype=torch.float32, device=x_ms.device)
+
+    def embed(self, x, x_ms):
+        z = self.fm.embed(x)                                        # [B, 200] float32
+        h = self.ms(self.ms_features(x_ms).to(z.dtype))             # [B, 32]
+        return torch.cat([z, h], dim=1)
+
+    def forward(self, x, x_ms):
+        return self.head(self.embed(x, x_ms))
+
+
+def build_labram_ms(n_chans: int = 19, n_times: int = 512, n_classes: int = 2, **kw) -> LabramMS:
+    """`labram_ms`: the labram wrapper built exactly as `build_model("labram", ..., **kw)` (published weights when
+    pretrained=True), plus the microstate branch and a new head (LaBraM's head init)."""
+    model = LabramMS(build_model("labram", n_chans, n_times, n_classes, **kw), n_classes)
+    nn.init.trunc_normal_(model.head.weight, std=0.02)
+    model.head.weight.data.mul_(0.001)
+    nn.init.zeros_(model.head.bias)
+    return model
+
+
 def n_parameters(model, trainable_only=True) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad or not trainable_only)
 

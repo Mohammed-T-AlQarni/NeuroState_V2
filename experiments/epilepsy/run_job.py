@@ -292,7 +292,7 @@ def build_cfg(job, train, device, overrides=None, maps=None) -> dict:
     ckpt_dir = Path(os.environ.get("NS_CKPT", "."))
     init = None
     if job.arm == "pre":
-        init = ckpt_dir / f"s1_{job.model}_s{job.seed}.pt"
+        init = ckpt_dir / f"s1_{J.STAGE1_MODEL.get(job.model, job.model)}_s{job.seed}.pt"   # labram_ms -> s1_labram
         if not init.is_file():
             raise Refused(f"pretrained arm needs the stage 1 checkpoint {init.name} in NS_CKPT (not found)")
     # Full 32-bit for every model, the foundation model included (3 Dec: the bf16 check failed; rule 14).

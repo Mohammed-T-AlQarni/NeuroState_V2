@@ -11,6 +11,7 @@ PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.m
     duplicate      the same job ID is present twice (two folders with one name, e.g. in two results folders)
     (not a problem) an original or earlier _rerun<k> next to a later _rerun<k>: the latest run is used and the
                    earlier ones are listed under "superseded" in the report (DECISIONS 5 Dec; PC4/05)
+    (not a problem) Study 2 folders (s2scr_ / s2conf_, 6 Dec) are never merged with Study 1: only counted
     unexpected     a finished job that jobs.csv does not list
     lock           split-lock hash differs from the other jobs (or is not recorded)
     machine        the versions of one unit (fold x repeat x seed, rule 11) come from more than one machine
@@ -107,6 +108,7 @@ class Merge:
     fusion: dict = field(default_factory=dict)          # fusion id -> Entry
     fusion_status: list = field(default_factory=list)
     superseded: list = field(default_factory=list)      # {"job", "used", "superseded"}: earlier runs not used
+    study2: list = field(default_factory=list)          # Study 2 job folders (s2scr_ / s2conf_): never merged here
 
     @property
     def fake(self) -> bool:
@@ -190,6 +192,9 @@ def merge(folders, jobs_csv, final=False) -> Merge:
             job = J.parse_job_id(name)
         except ValueError:
             m.problem("unexpected", name, f"folder {folder} is not a job ID")
+            continue
+        if job.round in J.S2_ROUNDS:                   # Study 2 has its own merge (6 Dec): ignored, only counted
+            m.study2.append(name)
             continue
         seen.setdefault(_base(job), []).append((job, folder))
     for base, found in sorted(seen.items()):
@@ -585,11 +590,13 @@ def write_report(m: Merge, out_dir) -> Path:
     rep = {"fake": m.fake, "final": m.final, "completeness": comp,
            "problems": [p.as_dict() for p in m.problems],
            "problem_counts": pd.Series([p.check for p in m.problems], dtype=str).value_counts().to_dict(),
-           "superseded": m.superseded}
+           "superseded": m.superseded, "study2_ignored": len(m.study2)}
     (out / "merge_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     lines = ["# Merge report" + (" (FAKE DATA)" if m.fake else ""), "",
              f"Jobs finished: {comp['finished']} / {comp['expected']}", ""]
     lines += [f"- round {r}: {v['finished']} / {v['expected']}" for r, v in sorted(comp["by_round"].items())]
+    if m.study2:
+        lines += ["", f"Study 2 job folders ignored (not part of this merge): {len(m.study2)}"]
     lines += ["", f"Late fusion folds complete: {comp['fusion_complete']} / {comp['fusion_expected']}", "",
               f"## Problems ({len(m.problems)})", ""]
     lines += ["| check | what | detail |", "|---|---|---|"] if m.problems else ["None."]

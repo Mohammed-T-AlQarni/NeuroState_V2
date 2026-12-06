@@ -4,6 +4,8 @@ Job IDs (shared/INTERFACES.md, *Job IDs*):
     <round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>     round scr | conf | t4
     l0_<model>_<run>_r<repeat>_f<fold>                        Level 0 (PC4's runner)
     s1_<model>_s<seed>                                         stage 1 checkpoint
+    <s2round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>   Study 2 (6 Dec): s2scr | s2conf, labram | labram_ms,
+                                                              arm scratch | pre; Study 1 merges ignore them
   optional suffix _rerun<n> (a rerun never reuses a finished job's ID). Anything else is rejected.
 
 Seeds (shared/RULES.md, rule 13): fold seed = 100 * repeat + fold; network seed = fold seed + 1000 * k for seed k
@@ -49,14 +51,20 @@ ARMS = ("scratch", "pre")
 # 3 Dec 2026: random-initialised control for the foundation model, screening round only (shared/INTERFACES.md).
 RAND_ARM = "rand"
 DEEP_MODELS = ("eegnet", "deep4", "shallow", "hybrid", "seqcnn", "labram", "cbramod")
-FOUNDATION_MODELS = ("labram", "cbramod")
+FOUNDATION_MODELS = ("labram", "cbramod", "labram_ms")      # labram_ms: Study 2 only (runs alone like labram)
 L0_MODELS = ("spectral_lr", "spectral_gbm", "microstates_lr", "microstates_koenig_lr")   # koenig: secondary (5 Dec)
+# Study 2 (6 Dec, its own preregistration): LaBraM-MS vs LaBraM rerun on the same units; separate rounds so that
+# Study 1 merges never mix them in. No rand arm.
+S2_ROUNDS = ("s2scr", "s2conf")
+S2_MODELS = ("labram", "labram_ms")
+# the stage 1 checkpoint a pre arm starts from (labram_ms: the LaBraM stage 1 backbone, s1_labram_s<k>.pt)
+STAGE1_MODEL = {"labram_ms": "labram"}
 N_REPEATS, N_FOLDS, N_SEEDS = 3, 5, 5
 LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "microstates_koenig_lr": 0, "eegnet": 1, "deep4": 1, "shallow": 1,
-         "hybrid": 2, "seqcnn": 2, "labram": 3, "cbramod": 3}
+         "hybrid": 2, "seqcnn": 2, "labram": 3, "cbramod": 3, "labram_ms": 3}
 # bands a model reads (for preloading only; the model itself asks for what it needs)
-MODEL_BANDS = {"hybrid": ("x", "x_ms"), "seqcnn": ("x_ms",)}
-NEEDS_MAPS = ("hybrid", "seqcnn")
+MODEL_BANDS = {"hybrid": ("x", "x_ms"), "seqcnn": ("x_ms",), "labram_ms": ("x", "x_ms")}
+NEEDS_MAPS = ("hybrid", "seqcnn", "labram_ms")
 # windows read through rather than seeking past, per read mode (set from PC3/01 hard-disk measurements)
 # cold-cache fake job, 300 real-size patients on PC3's HDD: mmap gap 0 / 8 / 64 = 421 / 705 / 707 windows/s;
 # file mode warm epoch gap 0 / 8 / 64 = 1,295 / 2,250 / 4,024 windows/s
@@ -70,6 +78,8 @@ _RE_MAIN = re.compile(rf"^({'|'.join(ROUNDS)})_({'|'.join(DEEP_MODELS)})_({'|'.j
                       rf"({'|'.join(ARMS + (RAND_ARM,))}){_RERUN}$")
 _RE_L0 = re.compile(rf"^l0_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}{_RERUN}$")
 _RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS)})_s{_D}{_RERUN}$")
+_RE_S2 = re.compile(rf"^({'|'.join(S2_ROUNDS)})_({'|'.join(S2_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
+                    rf"({'|'.join(ARMS)}){_RERUN}$")
 
 
 class JobIdError(ValueError):
@@ -176,6 +186,9 @@ def parse_job_id(text: str) -> Job:
     elif (m := _RE_S1.match(text)):
         model, s, rerun = m.groups()
         job = Job("s1", model, seed=int(s), rerun=rerun)
+    elif (m := _RE_S2.match(text)):
+        rnd, model, run, r, f, s, arm, rerun = m.groups()
+        job = Job(rnd, model, run, int(r), int(f), int(s), arm, rerun)
     else:
         raise JobIdError(f"not a valid job ID: {text!r}")
     _check_ranges(job, text)
@@ -715,8 +728,10 @@ def read_assignment(assignment) -> dict:
 def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, assignment=None, out=None):
     """All jobs of a round, grouped by unit (all compared versions of a unit together), in assignment order.
     Writes jobs.csv to `out` if given. Every unit must be assigned (a machine name or 'pool')."""
-    if round not in ROUNDS + ("l0",):
+    if round not in ROUNDS + ("l0",) + S2_ROUNDS:
         raise ValueError(f"unknown round {round!r}")
+    if round in S2_ROUNDS and (set(models) - set(S2_MODELS) or RAND_ARM in arms):
+        raise ValueError(f"Study 2 rounds take only {S2_MODELS} and arms {ARMS}")
     amap = read_assignment(assignment) if assignment is not None else {}
     units = []
     for r in repeats:
