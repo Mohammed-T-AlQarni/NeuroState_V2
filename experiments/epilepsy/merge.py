@@ -19,7 +19,9 @@ PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.m
     unexpected     a finished job that jobs.csv does not list
     lock           split-lock hash differs from the other jobs (or is not recorded)
     machine        the versions of one unit (fold x repeat x seed, rule 11) come from more than one machine
-    commit         more than one NeuroState_V2 commit inside one unit, one late fusion or one comparison (rule 12)
+    commit         more than one NeuroState_V2 commit inside one unit, one late fusion or one comparison (rule 12).
+                   Exception, EQUIVALENT_COMMITS (DECISIONS 7 Dec, PC4/13): a Level 0 job at e4ea966 counts as
+                   62a949d. Only that listed pair and only for Level 0 jobs; the report lists where it was used.
     t4_early       T4 predictions (or t4 jobs) present before the final round (--final not given; rule 9)
     label          oof / val `label` is not an integer 0 / 1 (1 = epilepsy; 3 Dec)
     val            (validation-only merges of choice.py) a finished job has no val_predictions.csv
@@ -64,6 +66,15 @@ ANALYSIS_ROUNDS = ("scr", "conf")
 # preregistered patient pooling of every deep model (Study 1 and Study 2; DECISIONS 6 Dec, PC4/08)
 POOL_REQUIRED = "attention"
 POOL_ROUNDS = ANALYSIS_ROUNDS + ("t4",) + J.S2_ROUNDS
+# Rule 12 exception (DECISIONS 7 Dec, "PC4/12 question, option (a)"; PC4/13): commits that count as one commit, for
+# jobs of the listed levels only. Any other pair, and a job of another level at a listed commit, stays a `commit`
+# problem. Full hashes only (results.json records the full hash).
+EQUIVALENT_COMMITS = (
+    {"commit": "e4ea966c9f4fdae86078a3c586d8d7906f9d5ec8",          # Level 0 confirmation (PC4/12)
+     "same_as": "62a949dd288a06b5516c199418c777c286b813c1",         # deep confirmation
+     "levels": (0,), "decided": "2026-12-07",
+     "reason": "level0/ changed only job ID, seed and unit handling in run_l0.py; seed 0 reproduces screening"},
+)
 
 
 # ------------------------------------------------------------------------------------------------ entries
@@ -87,6 +98,7 @@ class Entry:
     fake: bool = False
     parts: tuple = ()
     oof_tests: tuple = ()        # val_only merges: the test names in oof_predictions.csv (its values are not read)
+    rule12: tuple = ()           # late fusion: its parts' commits as rule 12 counts them (EQUIVALENT_COMMITS)
 
     @property
     def level(self) -> int:
@@ -118,6 +130,7 @@ class Merge:
     fusion_status: list = field(default_factory=list)
     superseded: list = field(default_factory=list)      # {"job", "used", "superseded"}: earlier runs not used
     study2: list = field(default_factory=list)          # Study 2 job folders (s2scr_ / s2conf_): never merged here
+    equivalent: list = field(default_factory=list)      # {"what", "commits"}: commits counted as one (EQUIVALENT_COMMITS)
 
     @property
     def fake(self) -> bool:
@@ -135,6 +148,31 @@ def _commit(res) -> str:
     if isinstance(c, dict) and c.get("commit"):
         return str(c["commit"])
     return str(res.get("code_commit") or "unknown")
+
+
+def rule12_commit(commit: str, level: int) -> str:
+    """The commit a job counts as for rule 12: its own, or the listed equivalent if the job's level is in scope."""
+    for eq in EQUIVALENT_COMMITS:
+        if commit == eq["commit"] and level in eq["levels"]:
+            return eq["same_as"]
+    return commit
+
+
+def _rule12_commits(entries) -> list:
+    """The commits of the entries as rule 12 counts them (a late fusion carries its parts' counted commits)."""
+    return sorted({c for e in entries for c in (e.rule12 or tuple(rule12_commit(x, e.level) for x in e.commits))})
+
+
+def _check_commits(m: Merge, entries, what, message) -> list:
+    """Counted commits of the entries; a `commit` problem if more than one (the raw commits are listed). If the raw
+    commits differ but count as one, the use of EQUIVALENT_COMMITS is recorded for the report."""
+    raw = sorted({c for e in entries for c in e.commits})
+    counted = _rule12_commits(entries)
+    if len(counted) > 1:
+        m.problem("commit", what, message + ", ".join(c[:12] for c in raw))
+    elif len(raw) > 1:
+        m.equivalent.append({"what": what, "commits": [c[:12] for c in raw]})
+    return counted
 
 
 def _lock(res):
@@ -306,10 +344,7 @@ def _check_units(m: Merge):
         machines = sorted({e.machine for e in es})
         if len(machines) > 1:
             m.problem("machine", unit, f"versions of the unit come from {len(machines)} machines: {', '.join(machines)}")
-        commits = sorted({c for e in es for c in e.commits})
-        if len(commits) > 1:
-            m.problem("commit", unit, "versions of the unit use different commits: " +
-                      ", ".join(c[:12] for c in commits))
+        _check_commits(m, es, unit, "versions of the unit use different commits: ")
 
 
 def _check_t4(m: Merge):
@@ -374,8 +409,7 @@ def late_fusion(m: Merge, out_dir=None) -> dict:
         if not parts or msj is None:
             continue
         commits = tuple(sorted({c for e in parts + [msj] for c in e.commits}))
-        if len(commits) > 1:
-            m.problem("commit", fid, "late fusion parts use different commits: " + ", ".join(c[:12] for c in commits))
+        counted = tuple(_check_commits(m, parts + [msj], fid, "late fusion parts use different commits: "))
         ens = _ensemble(parts).set_index(["pid", "test"])
         mp = msj.preds.set_index(["pid", "test"])
         if not mp.index.sort_values().equals(ens.index.sort_values()):
@@ -394,9 +428,9 @@ def late_fusion(m: Merge, out_dir=None) -> dict:
                   machine="+".join(sorted({p.machine for p in parts + [msj]})), commits=commits,
                   lock=msj.lock, n_train=msj.n_train, unit=f"{round_}_r{r}_f{f}", preds=fused,
                   fake=msj.fake or any(p.fake for p in parts),
-                  parts=tuple(p.id for p in parts) + (msj.id,))
+                  parts=tuple(p.id for p in parts) + (msj.id,), rule12=counted)
         m.fusion[fid] = e
-        status["complete"] = status["complete"] and len(commits) == 1
+        status["complete"] = status["complete"] and len(counted) == 1
         if out_dir is not None:
             d = Path(out_dir) / "late_fusion" / fid
             d.mkdir(parents=True, exist_ok=True)
@@ -615,11 +649,13 @@ def run_comparison(m: Merge, spec: Spec, n_boot=stats.N_BOOT) -> dict:
     if miss_a or miss_b or set(pa) != set(pb) or not pa:
         out["status"] = "incomplete"
         return out
-    commits = sorted({c for e in ea + eb for c in e.commits})
+    raw = sorted({c for e in ea + eb for c in e.commits})
+    commits = _check_commits(m, ea + eb, spec.name, "comparison mixes commits: ")
     if len(commits) > 1:
-        m.problem("commit", spec.name, "comparison mixes commits: " + ", ".join(c[:12] for c in commits))
-        out.update(status="mixed_commits", commits=[c[:12] for c in commits])
+        out.update(status="mixed_commits", commits=[c[:12] for c in raw])
         return out
+    if len(raw) > 1:
+        out["commits_equivalent"] = "+".join(c[:12] for c in raw)        # EQUIVALENT_COMMITS (Level 0 only)
     n_train = {(e.repeat, e.fold): e.n_train for e in ea}
     rows = []
     for tag, preds in (("a", pa), ("b", pb)):
@@ -672,7 +708,7 @@ def write_report(m: Merge, out_dir) -> Path:
     rep = {"fake": m.fake, "final": m.final, "completeness": comp,
            "problems": [p.as_dict() for p in m.problems],
            "problem_counts": pd.Series([p.check for p in m.problems], dtype=str).value_counts().to_dict(),
-           "superseded": m.superseded, "study2_ignored": len(m.study2)}
+           "superseded": m.superseded, "study2_ignored": len(m.study2), "equivalent_commits": m.equivalent}
     (out / "merge_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
     lines = ["# Merge report" + (" (FAKE DATA)" if m.fake else ""), "",
              f"Jobs finished: {comp['finished']} / {comp['expected']}", ""]
@@ -687,6 +723,10 @@ def write_report(m: Merge, out_dir) -> Path:
         lines += ["", f"## Superseded by a later rerun ({len(m.superseded)}, not used)", "",
                   "| job | used | superseded |", "|---|---|---|"]
         lines += [f"| {s['job']} | {s['used']} | {s['superseded']} |" for s in m.superseded]
+    if m.equivalent:
+        lines += ["", f"## Commits counted as one ({len(m.equivalent)}; Level 0 only, DECISIONS 7 Dec)", "",
+                  "| what | commits |", "|---|---|"]
+        lines += [f"| {q['what']} | {', '.join(q['commits'])} |" for q in m.equivalent]
     (out / "merge_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out / "merge_report.md"
 
