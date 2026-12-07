@@ -22,6 +22,7 @@ PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.m
     commit         more than one NeuroState_V2 commit inside one unit, one late fusion or one comparison (rule 12)
     t4_early       T4 predictions (or t4 jobs) present before the final round (--final not given; rule 9)
     label          oof / val `label` is not an integer 0 / 1 (1 = epilepsy; 3 Dec)
+    val            (validation-only merges of choice.py) a finished job has no val_predictions.csv
     fusion         late-fusion parts cover different patients or labels
 
 Rule 14a: without --scores only completeness and problems are written (rolling merges). --scores adds the long
@@ -85,6 +86,7 @@ class Entry:
     preds: pd.DataFrame
     fake: bool = False
     parts: tuple = ()
+    oof_tests: tuple = ()        # val_only merges: the test names in oof_predictions.csv (its values are not read)
 
     @property
     def level(self) -> int:
@@ -144,13 +146,29 @@ def _n_train(res):
     return int(c["n"]) if "n" in c else None
 
 
-def _read_preds(folder: Path) -> pd.DataFrame:
+def _norm_test(s: pd.Series) -> pd.Series:
+    return s.astype(str).map(lambda t: "val" if t.lower() == "val" else t.upper())
+
+
+def _read_preds(folder: Path, val_only=False) -> pd.DataFrame:
+    """A job's predictions. val_only (the screening choice, PC4/09): only val_predictions.csv is read, so no T1-T4
+    prediction is ever loaded; a row of it that is not "val" is dropped before anything else sees it."""
+    if val_only:
+        df = pd.read_csv(folder / "val_predictions.csv", dtype={"pid": str})
+        df["test"] = _norm_test(df["test"])
+        return df[df["test"] == "val"].reset_index(drop=True)
     parts = [pd.read_csv(folder / "oof_predictions.csv", dtype={"pid": str})]
     if (folder / "val_predictions.csv").is_file():
         parts.append(pd.read_csv(folder / "val_predictions.csv", dtype={"pid": str}))
     df = pd.concat(parts, ignore_index=True)
-    df["test"] = df["test"].astype(str).map(lambda t: "val" if t.lower() == "val" else t.upper())
+    df["test"] = _norm_test(df["test"])
     return df
+
+
+def _oof_tests(folder: Path) -> tuple:
+    """Only the test names of oof_predictions.csv (for the T4 check of a val_only merge); no other column is read."""
+    f = folder / "oof_predictions.csv"
+    return tuple(sorted(set(_norm_test(pd.read_csv(f, usecols=["test"])["test"])))) if f.is_file() else ()
 
 
 def _base(job: J.Job) -> str:
@@ -174,11 +192,12 @@ def find_jobs(folders) -> list:
     return out
 
 
-def _entry(job: J.Job, folder: Path, res: dict) -> Entry:
+def _entry(job: J.Job, folder: Path, res: dict, val_only=False) -> Entry:
     return Entry(id=job.id, round=job.round, model=job.model, run=job.run, repeat=job.repeat, fold=job.fold,
                  seed=job.seed, arm=job.arm, machine=str(res.get("machine") or "unknown"), commits=(_commit(res),),
-                 lock=_lock(res), n_train=_n_train(res), unit=job.unit, preds=_read_preds(folder),
-                 fake=bool((res.get("package") or {}).get("fake", False)))
+                 lock=_lock(res), n_train=_n_train(res), unit=job.unit, preds=_read_preds(folder, val_only),
+                 fake=bool((res.get("package") or {}).get("fake", False)),
+                 oof_tests=_oof_tests(folder) if val_only else ())
 
 
 # ------------------------------------------------------------------------------------------------ merge + checks
@@ -189,7 +208,9 @@ def read_expected(jobs_csv) -> pd.DataFrame:
     return df
 
 
-def merge(folders, jobs_csv, final=False) -> Merge:
+def merge(folders, jobs_csv, final=False, val_only=False) -> Merge:
+    """All checks on the finished job folders. val_only=True (choice.py, PC4/09): every entry holds only its
+    validation predictions (val_predictions.csv); a job without that file is a `val` problem."""
     expected = read_expected(jobs_csv)
     exp_ids = set(expected.job_id)
     m = Merge(expected=expected, entries={}, final=final)
@@ -222,7 +243,10 @@ def merge(folders, jobs_csv, final=False) -> Merge:
         _check_pool(m, job, res)
         if base not in exp_ids:
             m.problem("unexpected", base, "finished but not in jobs.csv")
-        e = _entry(job, folder, res)
+        if val_only and not (folder / "val_predictions.csv").is_file():
+            m.problem("val", job.id, "no val_predictions.csv (the screening choice reads only these)")
+            continue
+        e = _entry(job, folder, res, val_only)
         _check_labels(m, e)
         m.entries[base] = e
     for jid in sorted(exp_ids - set(m.entries)):
@@ -292,7 +316,7 @@ def _check_t4(m: Merge):
     if m.final:
         return
     for k, e in m.entries.items():
-        if e.round == "t4" or (e.preds.test == "T4").any():
+        if e.round == "t4" or (e.preds.test == "T4").any() or "T4" in e.oof_tests:
             m.problem("t4_early", k, "T4 predictions present before the final round")
 
 
