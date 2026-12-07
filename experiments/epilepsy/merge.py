@@ -444,10 +444,22 @@ def long_table(m: Merge) -> pd.DataFrame:
 
 
 # ------------------------------------------------------------------------------------------------ screening choice
+# Secondary analyses (preregistration: Koenig 2002 features; LaBraM `rand`, screening only): never a candidate for a
+# level, and not part of their model's own pick; by="model" lists them separately with "secondary": true (PC4/11).
+SECONDARY_MODELS = ("microstates_koenig_lr",)
+SECONDARY_ARMS = ("rand",)
+
+
+def _is_secondary(d: pd.DataFrame) -> pd.Series:
+    return d["model"].isin(SECONDARY_MODELS) | d["arm"].isin(SECONDARY_ARMS)
+
+
 def screening_choice(table: pd.DataFrame, rounds=("scr", "l0"), metric="auc", score="prob", test="val",
                      by="level") -> dict:
     """Best setting per level (or per model, by="model") by mean VALIDATION metric over the folds of the screening
-    round. Refuses anything but the validation patients: T1, T2, T3 and T4 numbers are never read for this choice."""
+    round. Refuses anything but the validation patients: T1, T2, T3 and T4 numbers are never read for this choice.
+    Secondary versions (SECONDARY_MODELS, SECONDARY_ARMS) are not candidates for a level; by="model" picks each
+    model among its primary versions and lists the secondary ones under their own key (labram rand: "labram_rand")."""
     if test != "val":
         raise ValueError("the screening choice uses validation patients only (test='val')")
     if metric not in SCREEN_METRICS:
@@ -459,15 +471,23 @@ def screening_choice(table: pd.DataFrame, rounds=("scr", "l0"), metric="auc", sc
     keys = ["level", "model", "run", "arm"]
     per = (sub.groupby(keys + ["repeat", "fold"], dropna=False)[metric].mean()      # mean over seeds of a fold
            .groupby(keys, dropna=False).agg(["mean", "count"]).reset_index())
+    sec = _is_secondary(per)
+    if by == "level":
+        groups = [(str(int(g)), d) for g, d in per[~sec].groupby("level")]
+    else:
+        groups = [(str(g), d) for g, d in per[~sec].groupby("model")]
+        groups += [(str(m) if a == "-" or m in SECONDARY_MODELS else f"{m}_{a}", d)
+                   for (m, a), d in per[sec].groupby(["model", "arm"])]
     out = {}
-    group_col = "level" if by == "level" else "model"
-    for g, d in per.groupby(group_col):
+    for key, d in groups:
         d = d.sort_values(["mean", "model", "run", "arm"], ascending=[metric == "brier", True, True, True])
         best = d.iloc[0]
-        out[str(int(g)) if by == "level" else str(g)] = {
+        out[key] = {
             "level": int(best["level"]), "model": best["model"], "run": best["run"],
             "arm": None if best["arm"] == "-" else best["arm"], f"val_{metric}": round(float(best["mean"]), 4),
             "n_folds": int(best["count"])}
+        if by == "model":
+            out[key]["secondary"] = bool(_is_secondary(d.iloc[[0]]).iloc[0])
     return out
 
 

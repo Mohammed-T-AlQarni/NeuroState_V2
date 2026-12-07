@@ -107,6 +107,34 @@ def test_problems_stop_the_run(world, copy, tmp_path, plant):
     assert want in rep["problem_counts"]
 
 
+def _val_rows(model, level, run, arm, aucs):
+    return [{"test": "val", "score": "prob", "round": "l0" if level == 0 else "scr", "level": level, "model": model,
+             "run": run, "arm": arm, "repeat": 0, "fold": f, "seed": None if level == 0 else 0, "auc": a}
+            for f, a in enumerate(aucs)]
+
+
+def test_secondary_versions_are_not_level_candidates():
+    """PC4/11 (preregistration): Koenig 2002 features and LaBraM rand are secondary. Even when they have the best
+    validation AUC they win no level and are not their model's pick; by model they are listed separately."""
+    t = pd.DataFrame(
+        _val_rows("microstates_lr", 0, "A", None, [0.70, 0.70]) +
+        _val_rows("microstates_koenig_lr", 0, "B", None, [0.90, 0.90]) +             # best at level 0, secondary
+        _val_rows("spectral_lr", 0, "C", None, [0.60, 0.60]) +
+        _val_rows("labram", 3, "A", "scratch", [0.75, 0.75]) +
+        _val_rows("labram", 3, "B", "pre", [0.80, 0.80]) +
+        _val_rows("labram", 3, "C", "rand", [0.95, 0.95]))                          # best labram, secondary
+    lv = MG.screening_choice(t)
+    assert (lv["0"]["model"], lv["0"]["run"]) == ("microstates_lr", "A")
+    assert (lv["3"]["model"], lv["3"]["run"], lv["3"]["arm"]) == ("labram", "B", "pre")
+    bm = MG.screening_choice(t, by="model")
+    assert bm["labram"]["arm"] == "pre" and bm["labram"]["secondary"] is False
+    assert bm["labram_rand"] == {"level": 3, "model": "labram", "run": "C", "arm": "rand", "val_auc": 0.95,
+                                 "n_folds": 2, "secondary": True}
+    assert bm["microstates_koenig_lr"]["secondary"] is True and bm["microstates_koenig_lr"]["run"] == "B"
+    assert bm["microstates_lr"]["secondary"] is False and set(bm) == {
+        "microstates_lr", "microstates_koenig_lr", "spectral_lr", "labram", "labram_rand"}
+
+
 def test_cli(world, tmp_path, capsys):
     args = ["--results", *map(str, world["res"].values()), "--jobs", str(world["jobs"]), "--out", str(tmp_path)]
     assert CH.main(args) == 0
