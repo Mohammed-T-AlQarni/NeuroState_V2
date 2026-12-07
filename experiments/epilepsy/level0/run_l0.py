@@ -1,8 +1,11 @@
 """Level 0 job runner (PC4; ops prompt PC4/01, step 4).
 
     python -m experiments.epilepsy.level0.run_l0 --job l0_<model>_<run>_r<r>_f<f> [--data DIR] [--results DIR]
+    python -m experiments.epilepsy.level0.run_l0 --job conf_<model>_<run>_r<r>_f<f>_s<k> ...   (confirmation)
 
-model: spectral_lr | spectral_gbm | microstates_lr | microstates_koenig_lr;  run: A | B | C;  r: 0-2;  f: 0-4.
+model: spectral_lr | spectral_gbm | microstates_lr | microstates_koenig_lr;  run: A | B | C;  r: 0-2;  f: 0-4;
+k: 0-4. Model seed (LightGBM random_state): fold seed 100 r + f for l0_ jobs; network seed 100 r + f + 1000 k for
+confirmation jobs (rule 13; DECISIONS 7 Dec), so seed 0 is the screening fit.
 microstates_lr backfits the pinned study template, microstates_koenig_lr the Koenig 2002 maps (secondary); no map
 is fitted per fold (PC4/04, 5 Dec).
 
@@ -41,6 +44,19 @@ PRED_COLS = list(C.PREFIXES)
 
 def fold_seed(repeat, fold):
     return 100 * repeat + fold                       # rule 13
+
+
+def model_seed(job):
+    """Fold seed for l0_ jobs (no seed); fold seed + 1000 k for confirmation jobs (rule 13)."""
+    base = fold_seed(job["repeat"], job["fold"])
+    return base if job["seed"] is None else base + 1000 * job["seed"]
+
+
+def job_unit(job):
+    """l0_r<r>_f<f>, or conf_l0_r<r>_f<f>_s<k> for a confirmation job (jobs.Job.unit)."""
+    if job["seed"] is None:
+        return f"l0_r{job['repeat']}_f{job['fold']}"
+    return f"{job['round']}_l0_r{job['repeat']}_f{job['fold']}_s{job['seed']}"
 
 
 def _sets_features(model, sets, data, seed, cache_dir, log):
@@ -85,7 +101,7 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
     t0 = time.time()
     jobs, scoring, api_src = C.job_api()
     job = jobs.parse_job_id(job_id)
-    if job["round"] != "l0" or job["model"] not in L0_MODELS:
+    if job["round"] not in ("l0", "conf") or job["model"] not in L0_MODELS:
         raise SystemExit(f"{job_id}: not a Level 0 job (models: {', '.join(L0_MODELS)})")
     data, results_root = Path(data), Path(results_root)
     out = results_root / job_id
@@ -104,7 +120,8 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
     sets = jobs.assemble(job, data)
     counts = {k: {"n": len(s), "n_pos": int(s.labels.sum())} for k, s in sets.items()}
     log("patients: " + ", ".join(f"{k} {v['n']}" for k, v in counts.items()))
-    seed = fold_seed(job["repeat"], job["fold"])
+    fseed = fold_seed(job["repeat"], job["fold"])
+    seed = model_seed(job)
 
     feats, finfo = _sets_features(job["model"], sets, data, seed, cache_dir, log)
     t = time.time()
@@ -116,7 +133,8 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
 
     m = scoring.patient_metrics(sets["t1"].labels, oof.loc[oof.test == "T1", "prob"].to_numpy())
     fm = pd.DataFrame([{"job_id": job_id, "model": job["model"], "run": job["run"], "repeat": job["repeat"],
-                        "fold": job["fold"], "test": "T1", **m}])
+                        "fold": job["fold"], **({} if job["seed"] is None else {"seed": job["seed"]}),
+                        "test": "T1", **m}])
 
     out.mkdir(parents=True)
     oof.to_csv(out / "oof_predictions.csv", index=False)
@@ -126,10 +144,11 @@ def run_job(job_id, data, results_root, cache_dir=None, quiet=False, machine=Non
               SP.LR_PARAMS if job["model"] == "spectral_lr" else SP.GBM_PARAMS)
     commit = C.code_commit()
     res = {"job_id": job_id, "status": "done", **{k: job[k] for k in ("round", "model", "run", "repeat", "fold")},
-           "level": 0, "unit": f"l0_r{job['repeat']}_f{job['fold']}",
+           "level": 0, "unit": job_unit(job),
            "machine": machine or os.environ.get("NS_MACHINE") or socket.gethostname(),
            "code": {"commit": commit}, "split_lock_sha256": lock.get("lock_sha256"),
-           "fold_seed": seed, "model_params": params,
+           "fold_seed": fseed, **({} if job["seed"] is None else {"seed": job["seed"], "model_seed": seed}),
+           "model_params": params,
            "features": ({"bands_hz": SP.BANDS, "coherence_pairs": SP.COH_PAIRS, "nperseg": SP.NPERSEG,
                          "hop": SP.HOP} if job["model"].startswith("spectral") else
                         {"K": MS.K, "band": "x_ms 2-20 Hz", "maps": MS.MAP_SOURCES[job["model"]],

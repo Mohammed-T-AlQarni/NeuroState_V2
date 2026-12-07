@@ -353,7 +353,7 @@ def foundation_record(job, fitted, cfg):
 
 
 def check_runnable(job):
-    if job.round == "l0":
+    if job.round == "l0" or J.LEVEL.get(job.model) == 0:      # l0_ and conf_<Level 0 model>_ (7 Dec)
         raise Refused("Level 0 jobs are run by PC4's level0/run_l0.py, not here")
     if job.round == "t4":
         raise Refused("T4 jobs wait for the director's T4 prompt (T4 is opened once, at the end)")

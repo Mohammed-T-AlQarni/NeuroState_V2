@@ -505,7 +505,7 @@ def _versions(m: Merge, round_) -> set:
     """(model, run, arm) versions expected in an analysis round, Level 0 and late fusion included."""
     ex = m.expected
     out = set()
-    for r in ex[ex["round"].isin([round_, "l0"])].itertuples():
+    for r in ex[ex["round"].isin([round_, _l0_round(round_)])].itertuples():
         arm = r.arm if isinstance(r.arm, str) and r.arm else None
         out.add((r.model, r.run, arm))
     if any(v[0] == FUSION_PARTS[1] for v in out):
@@ -536,9 +536,15 @@ def comparison_specs(m: Merge, round_, choice=None) -> list:
     return specs
 
 
+def _l0_round(round_) -> str:
+    """The round Level 0 jobs have in an analysis round: l0_ jobs in screening, conf_ jobs (with seeds) in
+    confirmation (7 Dec, PC4/12)."""
+    return "l0" if round_ == "scr" else round_
+
+
 def _version_entries(m: Merge, round_, version) -> list:
     model, run, arm = version
-    rnd = "l0" if LEVEL[model] == 0 else round_
+    rnd = _l0_round(round_) if LEVEL[model] == 0 else round_
     return [e for e in m.all_entries() if e.round == rnd and e.version == (model, run, arm)]
 
 
@@ -546,7 +552,7 @@ def _expected_folds(m: Merge, round_, version) -> dict:
     """{(repeat, fold): set(seeds)} expected for a version (late fusion: those of its EEGNet arm)."""
     model, run, arm = version
     src = FUSION_PARTS[0] if model == FUSION_MODEL else model
-    rnd = "l0" if LEVEL[model] == 0 else round_
+    rnd = _l0_round(round_) if LEVEL[model] == 0 else round_
     ex = m.expected
     sel = ex[(ex["round"] == rnd) & (ex["model"] == src) & (ex["run"] == run)]
     if arm is not None:

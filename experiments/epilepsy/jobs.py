@@ -3,6 +3,9 @@
 Job IDs (shared/INTERFACES.md, *Job IDs*):
     <round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>     round scr | conf | t4
     l0_<model>_<run>_r<repeat>_f<fold>                        Level 0 (PC4's runner)
+    conf_<l0 model>_<run>_r<repeat>_f<fold>_s<seed>           Level 0 confirmation (7 Dec, PC4/12): a seed, no arm;
+                                                              unit conf_l0_r<r>_f<f>_s<k> (PC4's runner, apart from
+                                                              the deep units of the same r, f, k)
     s1_<model>_s<seed>                                         stage 1 checkpoint
     <s2round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>   Study 2 (6 Dec): s2scr | s2conf, labram | labram_ms,
                                                               arm scratch | pre; Study 1 merges ignore them
@@ -77,6 +80,7 @@ _RERUN = r"(?:_(rerun[1-9]\d*))?"
 _RE_MAIN = re.compile(rf"^({'|'.join(ROUNDS)})_({'|'.join(DEEP_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
                       rf"({'|'.join(ARMS + (RAND_ARM,))}){_RERUN}$")
 _RE_L0 = re.compile(rf"^l0_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}{_RERUN}$")
+_RE_L0_CONF = re.compile(rf"^conf_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}{_RERUN}$")
 _RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS)})_s{_D}{_RERUN}$")
 _RE_S2 = re.compile(rf"^({'|'.join(S2_ROUNDS)})_({'|'.join(S2_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
                     rf"({'|'.join(ARMS)}){_RERUN}$")
@@ -133,6 +137,8 @@ class Job:
             return f"s1_s{self.seed}"
         if self.round == "l0":
             return f"l0_r{self.repeat}_f{self.fold}"
+        if LEVEL.get(self.model) == 0:                    # Level 0 confirmation: PC4's own unit (7 Dec)
+            return f"{self.round}_l0_r{self.repeat}_f{self.fold}_s{self.seed}"
         return f"{self.round}_r{self.repeat}_f{self.fold}_s{self.seed}"
 
     @property
@@ -183,6 +189,9 @@ def parse_job_id(text: str) -> Job:
     elif (m := _RE_L0.match(text)):
         model, run, r, f, rerun = m.groups()
         job = Job("l0", model, run, int(r), int(f), rerun=rerun)
+    elif (m := _RE_L0_CONF.match(text)):
+        model, run, r, f, s, rerun = m.groups()
+        job = Job("conf", model, run, int(r), int(f), int(s), rerun=rerun)
     elif (m := _RE_S1.match(text)):
         model, s, rerun = m.groups()
         job = Job("s1", model, seed=int(s), rerun=rerun)
@@ -203,6 +212,8 @@ def build_job_id(job: Job | None = None, **kw) -> str:
         text = f"s1_{j.model}_s{j.seed}{suffix}"
     elif j.round == "l0":
         text = f"l0_{j.model}_{j.run}_r{j.repeat}_f{j.fold}{suffix}"
+    elif LEVEL.get(j.model) == 0:
+        text = f"{j.round}_{j.model}_{j.run}_r{j.repeat}_f{j.fold}_s{j.seed}{suffix}"
     else:
         text = f"{j.round}_{j.model}_{j.run}_r{j.repeat}_f{j.fold}_s{j.seed}_{j.arm}{suffix}"
     if parse_job_id(text) != j:
@@ -745,7 +756,7 @@ def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, as
                 model_arms = list(arms)
                 if round == "scr" and model in FOUNDATION_MODELS and RAND_ARM not in model_arms:
                     model_arms.append(RAND_ARM)          # the rand control belongs to every screening unit (3 Dec)
-                for arm in ([None] if round == "l0" else model_arms):
+                for arm in ([None] if round == "l0" or LEVEL[model] == 0 else model_arms):
                     if arm == RAND_ARM and not (round == "scr" and model in FOUNDATION_MODELS):
                         continue
                     j = Job(round, model, run, r, f, k, arm)
