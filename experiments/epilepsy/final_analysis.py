@@ -24,10 +24,13 @@ With --scores (only when the team has said so: opening T1-T3 is its own prompt),
     t1_short_recordings.csv  the same T1 AUC from prob_1m, prob_2m, prob_5m, prob_10m and prob (14 min), plus the
                              reference rows.
     t2_t3.csv                per confirmation version at the validation threshold: T2 share of the normals
-                             flagged (mean over the fold-repeats), T3 share of the held-out epilepsy patients flagged
-                             (mean over the fold-repeats) and of the TUEP T3 patients flagged, each in its own fold
-                             (pooled per repeat, mean over repeats).
-    comparisons.csv          comparisons 1-5 (merge.run_comparison: seeds averaged per fold first, corrected
+                             flagged (mean over the fold-repeats); T3 headline = the combined share of the 52
+                             (per repeat: TUEP T3 patients flagged + 23 x the repeat's mean held-out share, over 52;
+                             mean over repeats; DECISIONS 8 Dec), beside its parts: the held-out share (mean over
+                             the fold-repeats) and the TUEP share, each patient in its own fold (pooled per repeat,
+                             mean over repeats).
+    comparisons.csv          comparisons 1-5 (5 = hybrid vs EEGNet both at hybrid's chosen run and arm, DECISIONS
+                             8 Dec; merge.run_comparison: seeds averaged per fold first, corrected
                              resampled t-test on the per-fold T1 AUC differences, paired patient bootstrap of the
                              difference, two-sided), Holm across all of them (stats.holm) beside the uncorrected p.
     analysis_report.md / analysis.json
@@ -198,8 +201,10 @@ def reference_rows(side_csv, n_boot) -> list:
 
 # ------------------------------------------------------------------------------------------------ T2 / T3
 def t2_t3_row(folds: dict) -> dict:
+    """T2 and T3 shares at each fold's validation threshold. Headline T3 (DECISIONS 8 Dec, answer 3): per repeat,
+    (TUEP T3 patients flagged + n_held x the repeat's mean held-out share) / (n_tuep + n_held), mean over repeats."""
     t2, held, held_n, t2_n = [], [], set(), set()
-    tuep = {}
+    tuep, held_r = {}, {}
     for (r, f), ens in sorted(folds.items()):
         thr = fold_threshold(ens)
         t1_pids = set(ens.loc[ens["test"] == "T1", "pid"])
@@ -208,12 +213,18 @@ def t2_t3_row(folds: dict) -> dict:
         h, tu = t3[~t3["pid"].isin(t1_pids)], t3[t3["pid"].isin(t1_pids)]
         t2.append(scoring.flagged_share(a["prob"], thr)["share"]), t2_n.add(len(a))
         held.append(scoring.flagged_share(h["prob"], thr)["share"]), held_n.add(len(h))
+        held_r.setdefault(r, []).append(held[-1])
         k, n = tuep.get(r, (0, 0))
         fs = scoring.flagged_share(tu["prob"], thr)
         tuep[r] = (k + fs["flagged"], n + fs["n"])
+    if len(held_n) != 1:
+        raise Refused(f"the held-out T3 set differs between folds ({sorted(held_n)} patients)")
+    nh = held_n.pop()
+    comb = [(k + nh * float(np.mean(held_r[r]))) / (n + nh) for r, (k, n) in sorted(tuep.items())]
     return {"t2_share": float(np.mean(t2)), "t2_share_min": float(np.min(t2)), "t2_share_max": float(np.max(t2)),
             "t2_n": "/".join(str(x) for x in sorted(t2_n)),
-            "t3_heldout_share": float(np.mean(held)), "t3_heldout_n": "/".join(str(x) for x in sorted(held_n)),
+            "t3_share": float(np.mean(comb)), "t3_n": "/".join(str(n + nh) for _, (_, n) in sorted(tuep.items())),
+            "t3_heldout_share": float(np.mean(held)), "t3_heldout_n": str(nh),
             "t3_tuep_share": float(np.mean([k / n for k, n in tuep.values()])),
             "t3_tuep_n": "/".join(str(n) for _, (_, n) in sorted(tuep.items())), "n_folds": len(folds)}
 
@@ -255,15 +266,16 @@ def comparison_specs(m: M.Merge, choice: dict) -> list:
         a, b = lv[hi], lv[lo]
         specs.append(M.Spec("level_vs_level_below", f"level {hi} ({a['model']}) vs level {lo} ({b['model']})",
                             "conf", (a["model"], a["run"], a.get("arm")), (b["model"], b["run"], b.get("arm"))))
-    winners = {c["model"]: c for c in lv.values()}                    # 5: hybrid vs EEGNet, chosen run and arm
-    if "hybrid" in winners and "eegnet" in winners:
-        h, e, rnd = winners["hybrid"], winners["eegnet"], "conf"
-    else:
-        bm = choice.get("by_model", {})
-        h, e, rnd = bm.get("hybrid"), bm.get("eegnet"), "scr"
-    if h and e:
-        specs.append(M.Spec("hybrid_vs_eegnet", f"hybrid {h['run']} {h['arm']} vs eegnet {e['run']} {e['arm']}", rnd,
-                            ("hybrid", h["run"], h["arm"]), ("eegnet", e["run"], e["arm"])))
+    # 5: hybrid vs EEGNet at HYBRID's chosen run and arm, both models (DECISIONS 8 Dec, answer 1: hypothesis 4 is
+    # "adding microstates to EEGNet", so only the microstates differ). Confirmation if EEGNet is also a level winner
+    # at that run and arm, else screening.
+    winners = {c["model"]: c for c in lv.values()}
+    h = winners.get("hybrid") or choice.get("by_model", {}).get("hybrid")
+    if h:
+        e = winners.get("eegnet")
+        rnd = "conf" if "hybrid" in winners and e and (e["run"], e.get("arm")) == (h["run"], h.get("arm")) else "scr"
+        specs.append(M.Spec("hybrid_vs_eegnet", f"hybrid vs eegnet run {h['run']} {h['arm']}", rnd,
+                            ("hybrid", h["run"], h["arm"]), ("eegnet", h["run"], h["arm"])))
     return specs
 
 

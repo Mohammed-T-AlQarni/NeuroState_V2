@@ -80,7 +80,7 @@ def plant_job(job, root, commit=C62, pool="attention", t4=False, machine="PCt"):
 
 def job_list():
     parts = [J.make_job_list("scr", ["shallow"], ["A", "B", "C"], [0], range(5), (0,), arms=("scratch",)),
-             J.make_job_list("scr", ["eegnet"], ["C"], [0], range(5), (0,), arms=("scratch",)),
+             J.make_job_list("scr", ["eegnet"], ["B", "C"], [0], range(5), (0,), arms=("scratch",)),
              J.make_job_list("scr", ["hybrid"], ["B"], [0], range(5), (0,), arms=("scratch",)),
              J.make_job_list("l0", ["spectral_gbm"], ["A", "B"], [0], range(5)),
              J.make_job_list("conf", ["shallow"], ["A"], range(3), range(5), range(5)),
@@ -236,6 +236,20 @@ def test_t2_t3_shares_hand(world, tables):
             n += len(tu)
         shares.append(k / n)
     assert row.t3_tuep_share == pytest.approx(np.mean(shares)) and row.t3_tuep_n == "2/2/2"
+    # headline T3 (DECISIONS 8 Dec): per repeat (TUEP flagged + 3 x the repeat's mean held-out share) / (2 + 3);
+    # held-out share per repeat = (2/3 + 2/3 + 1/3 + 1/3 + 1/3) / 5 = 7/15 in every repeat
+    comb = [(s * 2 + 3 * 7 / 15) / 5 for s in shares]
+    assert row.t3_share == pytest.approx(np.mean(comb)) and row.t3_n == "5/5/5"
+
+
+def test_comparison5_in_confirmation_when_both_are_winners(gathered):
+    ch = {"by_level": {"1": {"model": "eegnet", "run": "B", "arm": "scratch"},
+                       "2": {"model": "hybrid", "run": "B", "arm": "scratch"}}}
+    s = [x for x in FA.comparison_specs(gathered, ch) if x.family == "hybrid_vs_eegnet"]
+    assert [(x.round, x.a, x.b) for x in s] == [("conf", ("hybrid", "B", "scratch"), ("eegnet", "B", "scratch"))]
+    ch["by_level"]["1"]["run"] = "C"                                           # EEGNet chosen at another run
+    s = [x for x in FA.comparison_specs(gathered, ch) if x.family == "hybrid_vs_eegnet"]
+    assert [(x.round, x.b) for x in s] == [("scr", ("eegnet", "B", "scratch"))]
 
 
 def test_short_recordings(tables):
@@ -251,12 +265,13 @@ def test_short_recordings(tables):
 
 def test_comparisons_hand_corrected_t_and_holm(world, tables):
     c = tables["comparisons"]
-    assert list(zip(c.number, c.family)) == [(1, "run_B_vs_A"), (2, "run_C_vs_B"), (1, "run_B_vs_A"),
-                                             (3, "pre_vs_scratch"), (4, "level_vs_level_below"),
+    assert list(zip(c.number, c.family)) == [(2, "run_C_vs_B"), (1, "run_B_vs_A"), (2, "run_C_vs_B"),
+                                             (1, "run_B_vs_A"), (3, "pre_vs_scratch"), (4, "level_vs_level_below"),
                                              (5, "hybrid_vs_eegnet")]
-    assert (c.status == "complete").all() and (c.n_folds == [5, 5, 5, 15, 15, 5]).all()
-    assert list(c.round_label) == ["screening"] * 3 + ["confirmation"] * 2 + ["screening"]
-    assert c.iloc[5].a == "hybrid/B/scratch" and c.iloc[5].b == "eegnet/C/scratch"
+    assert (c.status == "complete").all() and (c.n_folds == [5, 5, 5, 5, 15, 15, 5]).all()
+    assert list(c.round_label) == ["screening"] * 4 + ["confirmation"] * 2 + ["screening"]
+    # comparison 5 (DECISIONS 8 Dec): both at hybrid's chosen run and arm, although EEGNet's own choice is C
+    assert c.iloc[6].a == "hybrid/B/scratch" and c.iloc[6].b == "eegnet/B/scratch"
     # comparison 3 by hand: per fold-repeat AUC of the seed ensembles, corrected resampled t-test
     d = []
     for r in range(3):
