@@ -27,6 +27,15 @@ PC3's scoring.py / stats.py) and checks, writing every problem to merge_report.m
     val            (validation-only merges of choice.py) a finished job has no val_predictions.csv
     fusion         late-fusion parts cover different patients or labels
 
+Study 2 mode (--study 2; PC4/18, answering PC2/08's question): merges ONLY Study 2 jobs (s2scr_ / s2conf_) with the
+same checks (missing, duplicate, unexpected, lock, unit machine and commit, pool, label, t4_early), plus
+    commit         every job at STUDY2_COMMIT (62a949d; Study 2 preregistration, DECISIONS 6-7 Dec)
+    study          a Study 1 job folder (scr_, l0_, conf_, t4_, s1_: also the exploratory conf_eegnet / conf_hybrid
+                   jobs), a results folder in or containing `results_explore_eegnet`, or a jobs.csv row that is not a
+                   Study 2 job
+Completeness only: --scores and --final are refused in Study 2 mode (the Study 2 choice is choice.py --study 2;
+confirmation scores have their own prompt). Study 1 mode (the default) is unchanged.
+
 Rule 14a: without --scores only completeness and problems are written (rolling merges). --scores adds the long
 table (one row per job x test x score: aggregate metrics, no patient codes), late fusion, the comparisons and the
 screening choice. Patient-level fused predictions go to <out>/late_fusion/<id>/oof_predictions.csv (NEVER in git).
@@ -75,6 +84,10 @@ EQUIVALENT_COMMITS = (
      "levels": (0,), "decided": "2026-12-07",
      "reason": "level0/ changed only job ID, seed and unit handling in run_l0.py; seed 0 reproduces screening"},
 )
+# Study 2 mode (PC4/18): the commit of every Study 2 job, and the exploratory folder it never reads (DECISIONS 8 Dec)
+STUDY2_COMMIT = "62a949dd288a06b5516c199418c777c286b813c1"
+EXPLORE_FOLDER = "results_explore_eegnet"
+STUDIES = (1, 2)
 
 
 # ------------------------------------------------------------------------------------------------ entries
@@ -131,6 +144,7 @@ class Merge:
     superseded: list = field(default_factory=list)      # {"job", "used", "superseded"}: earlier runs not used
     study2: list = field(default_factory=list)          # Study 2 job folders (s2scr_ / s2conf_): never merged here
     equivalent: list = field(default_factory=list)      # {"what", "commits"}: commits counted as one (EQUIVALENT_COMMITS)
+    study: int = 1                                      # 2: Study 2 mode (only s2scr_ / s2conf_ jobs; PC4/18)
 
     @property
     def fake(self) -> bool:
@@ -246,18 +260,43 @@ def read_expected(jobs_csv) -> pd.DataFrame:
     return df
 
 
-def merge(folders, jobs_csv, final=False, val_only=False) -> Merge:
+def _check_study2_inputs(m: Merge, folders):
+    """Study 2 mode: a `study` problem for a results folder in or containing the exploratory folder, and for every
+    jobs.csv row that is not a Study 2 job."""
+    for f in folders:
+        p = Path(f).resolve()
+        inside = any(part.lower() == EXPLORE_FOLDER for part in p.parts)
+        holds = p.is_dir() and any(d.is_dir() and d.name.lower() == EXPLORE_FOLDER for d in p.iterdir())
+        if inside or holds:
+            m.problem("study", str(f), f"{'in' if inside else 'contains'} {EXPLORE_FOLDER}: never part of Study 2")
+    other = m.expected[~m.expected["round"].isin(J.S2_ROUNDS)]
+    for jid in other.job_id:
+        m.problem("study", jid, "jobs.csv lists a job that is not a Study 2 job (s2scr_ / s2conf_)")
+
+
+def merge(folders, jobs_csv, final=False, val_only=False, study=1) -> Merge:
     """All checks on the finished job folders. val_only=True (choice.py, PC4/09): every entry holds only its
-    validation predictions (val_predictions.csv); a job without that file is a `val` problem."""
+    validation predictions (val_predictions.csv); a job without that file is a `val` problem. study=2 (PC4/18):
+    Study 2 mode, see the module docstring."""
+    if study not in STUDIES:
+        raise ValueError(f"study must be one of {STUDIES}")
     expected = read_expected(jobs_csv)
     exp_ids = set(expected.job_id)
-    m = Merge(expected=expected, entries={}, final=final)
+    m = Merge(expected=expected, entries={}, final=final, study=study)
+    if study == 2:
+        _check_study2_inputs(m, folders)
     seen, seen_s2 = {}, {}
     for name, folder in find_jobs(folders):
         try:
             job = J.parse_job_id(name)
         except ValueError:
             m.problem("unexpected", name, f"folder {folder} is not a job ID")
+            continue
+        if study == 2:                                 # Study 2 mode: Study 2 jobs only, everything else refused
+            if job.round not in J.S2_ROUNDS:
+                m.problem("study", name, "a Study 1 or exploratory job folder in a Study 2 merge")
+            else:
+                seen.setdefault(_base(job), []).append((job, folder))
             continue
         if job.round in J.S2_ROUNDS:                   # Study 2 has its own merge (6 Dec): ignored, only counted
             m.study2.append(name)
@@ -287,11 +326,17 @@ def merge(folders, jobs_csv, final=False, val_only=False) -> Merge:
         e = _entry(job, folder, res, val_only)
         _check_labels(m, e)
         m.entries[base] = e
-    for jid in sorted(exp_ids - set(m.entries)):
+    not_s2 = set(expected.job_id[~expected["round"].isin(J.S2_ROUNDS)]) if study == 2 else set()
+    for jid in sorted(exp_ids - set(m.entries) - not_s2):        # (Study 2 mode: those are `study` problems)
         m.problem("missing", jid, "no finished job folder")
     _check_locks(m)
     _check_units(m)
     _check_t4(m)
+    if study == 2:
+        for k, e in sorted(m.entries.items()):
+            if e.commits != (STUDY2_COMMIT,):
+                m.problem("commit", k, f"commit {', '.join(c[:12] for c in e.commits)}, Study 2 jobs must be at "
+                                       f"{STUDY2_COMMIT[:12]}")
     return m
 
 
@@ -709,8 +754,11 @@ def write_report(m: Merge, out_dir) -> Path:
            "problems": [p.as_dict() for p in m.problems],
            "problem_counts": pd.Series([p.check for p in m.problems], dtype=str).value_counts().to_dict(),
            "superseded": m.superseded, "study2_ignored": len(m.study2), "equivalent_commits": m.equivalent}
+    if m.study == 2:                                   # (Study 1 reports unchanged)
+        rep["study"] = 2
     (out / "merge_report.json").write_text(json.dumps(rep, indent=1), encoding="utf-8")
-    lines = ["# Merge report" + (" (FAKE DATA)" if m.fake else ""), "",
+    title = "# Merge report" + (" (Study 2 mode)" if m.study == 2 else "")
+    lines = [title + (" (FAKE DATA)" if m.fake else ""), "",
              f"Jobs finished: {comp['finished']} / {comp['expected']}", ""]
     lines += [f"- round {r}: {v['finished']} / {v['expected']}" for r, v in sorted(comp["by_round"].items())]
     if m.study2:
@@ -731,8 +779,16 @@ def write_report(m: Merge, out_dir) -> Path:
     return out / "merge_report.md"
 
 
-def run(folders, jobs_csv, out_dir, scores=False, final=False, choice=None, n_boot=stats.N_BOOT):
-    """Merge, check, and (with scores=True) late fusion, long table, comparisons, screening choice."""
+def run(folders, jobs_csv, out_dir, scores=False, final=False, choice=None, n_boot=stats.N_BOOT, study=1):
+    """Merge, check, and (with scores=True) late fusion, long table, comparisons, screening choice. study=2:
+    completeness only (scores and final refused)."""
+    if study == 2 and (scores or final):
+        raise ValueError("Study 2 mode is completeness only: --scores and --final are refused (the Study 2 choice is "
+                         "choice.py --study 2)")
+    if study == 2:
+        m = merge(folders, jobs_csv, final=final, study=2)
+        write_report(m, Path(out_dir))
+        return m, None
     m = merge(folders, jobs_csv, final=final)
     out = Path(out_dir)
     if not scores:
@@ -761,9 +817,14 @@ def main(argv=None):
     ap.add_argument("--final", action="store_true", help="final round: T4 predictions allowed")
     ap.add_argument("--choice", help="screening choice JSON {level: {model, run, arm}} for level comparisons")
     ap.add_argument("--n-boot", type=int, default=stats.N_BOOT)
+    ap.add_argument("--study", type=int, choices=STUDIES, default=1,
+                    help="2: Study 2 mode, only s2scr_ / s2conf_ jobs, completeness only (PC4/18)")
     a = ap.parse_args(argv)
+    if a.study == 2 and (a.scores or a.final):
+        ap.error("--study 2 is completeness only: --scores and --final are refused")
     choice = json.loads(Path(a.choice).read_text(encoding="utf-8")) if a.choice else None
-    m, _ = run(a.results, a.jobs, a.out, scores=a.scores, final=a.final, choice=choice, n_boot=a.n_boot)
+    m, _ = run(a.results, a.jobs, a.out, scores=a.scores, final=a.final, choice=choice, n_boot=a.n_boot,
+               study=a.study)
     c = completeness(m)
     print(f"jobs finished {c['finished']} / {c['expected']}; problems: {len(m.problems)}; report in {a.out}")
     return 0 if not m.problems else 1
