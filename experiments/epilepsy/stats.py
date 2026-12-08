@@ -7,6 +7,8 @@
     corrected_ttest(diffs, n_test, n_train)    Nadeau-Bengio corrected resampled t-test (summarize_main.corrected_t)
     paired_fold_diffs(folds, a, b, metric)     paired per-fold differences for a preregistered comparison, with the
                                                test/train ratio taken from the real fold sizes (n_test, n_train)
+    holm(pvalues)                              Holm step-down adjusted p-values across the preregistered comparisons
+                                               (added by PC4, PC4/14)
 
 Bootstrap settings as the earlier NeuroState analyses (experiments/summarize_main.py): 2000 resamples, seed 12345,
 stratified by label, percentile interval.
@@ -102,6 +104,23 @@ def corrected_ttest(diffs, n_test, n_train):
     if len(d) < 2:
         return float("nan"), float("nan")
     return corrected_t(d, n_train, n_test)
+
+
+def holm(pvalues) -> np.ndarray:
+    """Holm (1979) step-down adjusted p-values, in the input order: the k-th smallest of m p-values is multiplied by
+    (m - k + 1), a running maximum keeps them monotone, and they are capped at 1. NaN stays NaN and does not count
+    in m (an incomplete comparison is not part of the family)."""
+    p = np.asarray(pvalues, dtype=float).ravel()
+    out = np.full(p.shape, np.nan)
+    ok = np.flatnonzero(np.isfinite(p))
+    if len(ok) == 0:
+        return out
+    if ((p[ok] < 0) | (p[ok] > 1)).any():
+        raise ValueError("p-values must be in [0, 1]")
+    order = ok[np.argsort(p[ok], kind="mergesort")]
+    m = len(order)
+    out[order] = np.minimum(1.0, np.maximum.accumulate((m - np.arange(m)) * p[order]))
+    return out
 
 
 def paired_fold_diffs(folds: pd.DataFrame, a, b, metric="auc", by="model", keys=("repeat", "fold"),
