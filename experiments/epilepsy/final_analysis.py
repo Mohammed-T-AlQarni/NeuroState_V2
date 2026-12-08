@@ -5,6 +5,9 @@ comparisons and statistics*, amendments 1-3; PC4/14), from saved predictions onl
         --choice choice.json --side-variables oof_side_variables.csv --out <new dir> [--scores] [--n-boot 2000]
 
 Gathering (always): merge.merge over the folders and jobs.csv, then refuses (no table written) if
+    - a results folder lies in, or contains, an exploratory folder `results_explore_eegnet`, or holds a
+      `conf_eegnet_*` job folder, or jobs.csv lists a confirmation `eegnet` job (the exploratory EEGNet pair, DECISIONS
+      8 Dec "Exploratory EEGNet pair approved" point 4: kept apart from the locked Study 1 analysis; PC4/16),
     - jobs.csv lists anything but Study 1 screening / Level 0 / confirmation jobs (t4_, s1_, s2scr_, s2conf_),
     - a Study 2 job folder (s2scr_ / s2conf_) is among the folders,
     - the merge has any problem: missing, duplicate, unexpected, lock, machine, commit, label, a T4 row or t4 job
@@ -62,6 +65,9 @@ TESTS = ("val", "T1", "T2", "T3")
 COMPARISON_NUMBER = {"run_B_vs_A": 1, "run_C_vs_B": 2, "pre_vs_scratch": 3, "level_vs_level_below": 4,
                      "hybrid_vs_eegnet": 5}
 REFERENCE = "side_variables"
+# the exploratory EEGNet pair (DECISIONS 8 Dec, point 4): its own results folder; never analysed here
+EXPLORE_FOLDER = "results_explore_eegnet"
+EXPLORE_PREFIX = "conf_eegnet_"
 
 
 class Refused(RuntimeError):
@@ -69,9 +75,34 @@ class Refused(RuntimeError):
 
 
 # ------------------------------------------------------------------------------------------------ gathering
+def refuse_exploratory(folders, expected: pd.DataFrame | None = None) -> None:
+    """Refuses (Refused) if any results folder is, lies in, or directly contains a `results_explore_eegnet` folder,
+    holds a `conf_eegnet_*` job folder (finished or not, any rerun), or if jobs.csv lists a confirmation `eegnet` job.
+    Reads folder names only."""
+    for f in folders:
+        p = Path(f).resolve()
+        if any(part.lower() == EXPLORE_FOLDER for part in p.parts):
+            raise Refused(f"{f} is in an exploratory folder ({EXPLORE_FOLDER}): the exploratory EEGNet pair is never "
+                          "part of the locked Study 1 analysis (DECISIONS 8 Dec)")
+        if p.is_dir():
+            names = [d.name for d in p.iterdir() if d.is_dir()]
+            if any(n.lower() == EXPLORE_FOLDER for n in names):
+                raise Refused(f"{f} contains an exploratory folder ({EXPLORE_FOLDER}): refused (DECISIONS 8 Dec)")
+            bad = sorted(n for n in names if n.startswith(EXPLORE_PREFIX))
+            if bad:
+                raise Refused(f"{len(bad)} {EXPLORE_PREFIX}* job folder(s) in {f}, e.g. {bad[0]}: confirmation EEGNet "
+                              "jobs are the exploratory pair, never part of the locked Study 1 analysis (DECISIONS 8 Dec)")
+    if expected is not None:
+        n = int(((expected["round"] == "conf") & (expected["model"] == "eegnet")).sum())
+        if n:
+            raise Refused(f"jobs.csv lists {n} confirmation eegnet job(s): the exploratory pair is never part of the "
+                          "locked Study 1 analysis (DECISIONS 8 Dec)")
+
+
 def gather(folders, jobs_csv) -> M.Merge:
     """merge.merge + late fusion + every refusal of the module docstring. Reads no metric."""
     ex = M.read_expected(jobs_csv)
+    refuse_exploratory(folders, ex)
     other = sorted(set(ex["round"]) - set(STUDY1_ROUNDS))
     if other:
         raise Refused(f"jobs.csv lists jobs of round(s) {', '.join(other)}: only Study 1 {STUDY1_ROUNDS} are analysed")

@@ -348,6 +348,50 @@ def test_missing_job_refused(copy):
     _refused(copy, "missing")
 
 
+# ------------------------------------------------------------------------------------------------ exploratory guard
+def _all_bytes(folder):
+    return {p.name: p.read_bytes() for p in sorted(folder.iterdir())}
+
+
+def test_guard_leaves_study1_outputs_byte_identical(world, tmp_path, monkeypatch):
+    """PC4/16: the guard against the exploratory EEGNet pair changes no Study 1 output (gather and every table)."""
+    ch = tmp_path / "choice.json"
+    ch.write_text(json.dumps(CHOICE))
+    args = ["--results", str(world["res"]), "--jobs", str(world["jobs"]), "--choice", str(ch),
+            "--side-variables", str(world["side"]), "--scores", "--n-boot", str(N_BOOT)]
+    assert FA.main(args + ["--out", str(tmp_path / "with_guard")]) == 0
+    monkeypatch.setattr(FA, "refuse_exploratory", lambda folders, expected=None: None)
+    assert FA.main(args + ["--out", str(tmp_path / "without_guard")]) == 0
+    a, b = _all_bytes(tmp_path / "with_guard"), _all_bytes(tmp_path / "without_guard")
+    assert sorted(a) == sorted(b) and len(a) == 8 and all(a[k] == b[k] for k in a)
+
+
+def test_conf_eegnet_folder_refused(copy):
+    plant_job(J.parse_job_id("conf_eegnet_B_r0_f0_s0_scratch"), copy / "res")
+    _refused(copy, "conf_eegnet_")
+    shutil.rmtree(copy / "res" / "conf_eegnet_B_r0_f0_s0_scratch")
+    (copy / "res" / "conf_eegnet_B_r0_f0_s0_pre_rerun1").mkdir()                 # even unfinished, any rerun
+    _refused(copy, "conf_eegnet_")
+
+
+def test_explore_folder_refused(copy):
+    ex = copy / "res" / FA.EXPLORE_FOLDER                                          # contained in a results folder
+    ex.mkdir()
+    _refused(copy, "exploratory folder")
+    shutil.rmtree(ex)
+    inside = copy / FA.EXPLORE_FOLDER / "pc2"                                      # a results folder inside one
+    inside.mkdir(parents=True)
+    with pytest.raises(FA.Refused, match="exploratory folder"):
+        FA.gather([copy / "res", inside], copy / "jobs.csv")
+
+
+def test_conf_eegnet_in_jobs_csv_refused(copy):
+    jl = pd.read_csv(copy / "jobs.csv", dtype=str)
+    extra = J.make_job_list("conf", ["eegnet"], ["B"], [0], [0], (0,), arms=("scratch",)).astype(str)
+    pd.concat([jl, extra]).to_csv(copy / "jobs.csv", index=False)
+    _refused(copy, "confirmation eegnet")
+
+
 # ------------------------------------------------------------------------------------------------ command line
 def test_cli_gathers_without_scores_and_writes_tables_with(world, tmp_path):
     out = tmp_path / "gather"
