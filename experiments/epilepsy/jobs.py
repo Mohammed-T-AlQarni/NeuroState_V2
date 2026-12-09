@@ -6,7 +6,8 @@ Job IDs (shared/INTERFACES.md, *Job IDs*):
     conf_<l0 model>_<run>_r<repeat>_f<fold>_s<seed>           Level 0 confirmation (7 Dec, PC4/12): a seed, no arm;
                                                               unit conf_l0_r<r>_f<f>_s<k> (PC4's runner, apart from
                                                               the deep units of the same r, f, k)
-    s1_<model>_s<seed>                                         stage 1 checkpoint
+    s1_<model>_s<seed>                                         stage 1 checkpoint (deep models, and labram_ms:
+                                                              exploratory, DECISIONS 9 Dec; never used by Study 2)
     <s2round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>   Study 2 (6 Dec): s2scr | s2conf, labram | labram_ms,
                                                               arm scratch | pre; Study 1 merges ignore them
   optional suffix _rerun<n> (a rerun never reuses a finished job's ID). Anything else is rejected.
@@ -62,6 +63,9 @@ S2_ROUNDS = ("s2scr", "s2conf")
 S2_MODELS = ("labram", "labram_ms")
 # the stage 1 checkpoint a pre arm starts from (labram_ms: the LaBraM stage 1 backbone, s1_labram_s<k>.pt)
 STAGE1_MODEL = {"labram_ms": "labram"}
+# stage 1 jobs of models outside DEEP_MODELS: s1_labram_ms_s<k> (exploratory seizure follow-up, DECISIONS 9 Dec). Their
+# checkpoints are never a pre arm's start (STAGE1_MODEL above is unchanged) and the job scores nothing (stage1.py).
+S1_EXPLORE_MODELS = ("labram_ms",)
 N_REPEATS, N_FOLDS, N_SEEDS = 3, 5, 5
 LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "microstates_koenig_lr": 0, "eegnet": 1, "deep4": 1, "shallow": 1,
          "hybrid": 2, "seqcnn": 2, "labram": 3, "cbramod": 3, "labram_ms": 3}
@@ -81,7 +85,7 @@ _RE_MAIN = re.compile(rf"^({'|'.join(ROUNDS)})_({'|'.join(DEEP_MODELS)})_({'|'.j
                       rf"({'|'.join(ARMS + (RAND_ARM,))}){_RERUN}$")
 _RE_L0 = re.compile(rf"^l0_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}{_RERUN}$")
 _RE_L0_CONF = re.compile(rf"^conf_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}{_RERUN}$")
-_RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS)})_s{_D}{_RERUN}$")
+_RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS + S1_EXPLORE_MODELS)})_s{_D}{_RERUN}$")
 _RE_S2 = re.compile(rf"^({'|'.join(S2_ROUNDS)})_({'|'.join(S2_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
                     rf"({'|'.join(ARMS)}){_RERUN}$")
 

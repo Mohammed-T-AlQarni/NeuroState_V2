@@ -8,6 +8,12 @@
     detect_to_csv(ckpt, edf_paths, out_csv, thr)          # TUEG Y: path,start_s,stop_s for seizure_cut.py --intervals
 
 Decisions followed (ops repo shared/DECISIONS.md, shared/INTERFACES.md):
+  - labram_ms stage 1 (DECISIONS 9 Dec, seizure follow-up, exploratory; PC4/21): s1_labram_ms_s<k> is s1_labram_s<k>
+    in everything except the model: the published LaBraM weights plus a fresh microstate branch (study template),
+    trained with the head in the head-only epochs (as Study 2 fine-tuning), then the whole network. The job scores
+    NOTHING: no TUSZ dev or eval scores, no s1_metrics.csv (PC1/24); only the per-epoch dev window AUC that early
+    stopping needs stays in the history. TUSZ eval predictions come from stage1_eval_predictions.py. Its checkpoint
+    is never a pre arm's start (jobs.STAGE1_MODEL is unchanged).
   - Data: seizure/<pid>.npz of the package (x float16 [n, 19, 512] 1-40 Hz, y int8, start_s), patients from the locked
     splits tusz_train / tusz_dev / tusz_eval (split lock checked first). Read through PC3's memory-mapped PatientSet.
   - Sampling (30 Nov): every epoch uses EVERY seizure window of TUSZ train plus the same number of background windows
@@ -275,6 +281,9 @@ def _gather(sset, rows, bands):
 
 def make_model(name, n_chans=19, n_times=512, dropout=0.5, fm_pretrained=True):
     """build_model(name) for the CNNs; the foundation model through PC5's wrapper (x in microvolts, in_uv 1.0)."""
+    if name == "labram_ms":                         # published LaBraM weights + a fresh microstate branch (9 Dec)
+        from experiments.epilepsy.models import foundation as F
+        return F.build_labram_ms(n_chans, n_times, 2, pretrained=fm_pretrained, in_uv=1.0, amp=False)
     if name in FOUNDATION_MODELS:
         from experiments.epilepsy.models import foundation as F
         return F.build_model(name, n_chans, n_times, 2, pretrained=fm_pretrained, in_uv=1.0, amp=False)
@@ -445,7 +454,8 @@ def fit_stage1(model_name, seed, cfg=None, progress=None, sets=None) -> Stage1Fi
     def new_phase_opt(phase):
         if phase == "head":
             T._set_frozen(model, True)
-            return T._make_opt(list(model.head.parameters()), cfg["head_lr"], cfg, 0)
+            # labram_ms: its new microstate branch trains with the head (T._new_params is empty for other models)
+            return T._make_opt(list(model.head.parameters()) + T._new_params(model), cfg["head_lr"], cfg, 0)
         T._set_frozen(model, False)
         lr = cfg["finetune_lr"] if model_name in FOUNDATION_MODELS else cfg["lr"]
         return T._make_opt(list(model.parameters()), lr, cfg, cfg["max_epochs"])
@@ -604,13 +614,16 @@ def run_s1_job(job_id, data=None, results=None, device=None, machine=None, cfg_o
         resumed = progress.exists()
         log(f"job {job.id} on {machine or socket.gethostname()} ({'resume' if resumed else 'start'})")
         cfg = make_cfg({**(cfg_overrides or {}), "device": device, "data": data or (cfg_overrides or {}).get("data")})
-        score_eval = job.seed == 0 and not _eval_already_scored(results, job.model, job.id)
+        no_scores = job.model in J.S1_EXPLORE_MODELS          # 9 Dec follow-up: no dev / eval scoring in the job
+        score_eval = job.seed == 0 and not no_scores and not _eval_already_scored(results, job.model, job.id)
         splits = ("train", "dev", "eval") if score_eval else ("train", "dev")
         sets, missing, lock = stage1_sets(cfg["data"], splits, cfg["ms_cache"], cfg["read_mode"])
         log(f"split lock ok ({(lock or '')[:12]}); patients " +
             ", ".join(f"{s} {len(sets[s].pids)}" for s in splits) +
             (f"; without a seizure/ file: {missing}" if any(missing.values()) else ""))
-        if job.seed == 0 and not score_eval:
+        if no_scores:
+            log("exploratory stage 1 job (DECISIONS 9 Dec): no TUSZ dev or eval scores (stage1_eval_predictions.py)")
+        elif job.seed == 0 and not score_eval:
             log("TUSZ eval was already scored for this model's seed 0: not scored again")
         if job.model in NEEDS_MAPS and cfg["maps"] is None:
             _, rec = stage1_maps_with_record(sets["train"])   # stops here, before training, if the template is wrong
@@ -619,15 +632,16 @@ def run_s1_job(job_id, data=None, results=None, device=None, machine=None, cfg_o
         log(f"fit finished in {fit.minutes:.1f} min ({len(fit.history)} epochs)")
         ckpt = save_checkpoint(fit, ckpt_dir / f"{job.id}.pt")
         log(f"checkpoint written: {ckpt.name}")
-        scores = {"tusz_dev": score_split(fit.model, sets["dev"], cfg["predict_batch"])}
+        scores = {} if no_scores else {"tusz_dev": score_split(fit.model, sets["dev"], cfg["predict_batch"])}
         if score_eval:
             scores["tusz_eval"] = score_split(fit.model, sets["eval"], cfg["predict_batch"])
             log("TUSZ eval scored (seed 0, once)")
-        rows = [{"job_id": job.id, "model": job.model, "seed": job.seed, **{k: v for k, v in s.items()
-                                                                           if k != "settings"}}
-                for s in scores.values()]
-        import pandas as pd
-        R.write_csv_atomic(out / "s1_metrics.csv", pd.DataFrame(rows))
+        if not no_scores:
+            rows = [{"job_id": job.id, "model": job.model, "seed": job.seed, **{k: v for k, v in s.items()
+                                                                               if k != "settings"}}
+                    for s in scores.values()]
+            import pandas as pd
+            R.write_csv_atomic(out / "s1_metrics.csv", pd.DataFrame(rows))
         res = {"job_id": job.id, "status": "done", "round": "s1", "model": job.model, "seed": job.seed,
                "seeds": {"net_seed": fit.net_seed, "rule": "stage 1 network seed 1000*k"},
                "cfg": {k: (v if k != "maps" else ("given" if v is not None else None)) for k, v in cfg.items()},

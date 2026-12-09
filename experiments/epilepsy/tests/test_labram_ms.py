@@ -139,8 +139,9 @@ def test_study2_ids_round_trip(text):
 
 @pytest.mark.parametrize("text", ["s2scr_labram_ms_A_r0_f0_s0_rand", "s2scr_eegnet_A_r0_f0_s0_scratch",
                                   "scr_labram_ms_A_r0_f0_s0_scratch", "conf_labram_ms_A_r0_f0_s0_pre",
-                                  "s1_labram_ms_s0", "s2t4_labram_ms_A_r0_f0_s0_pre", "s2scr_labram_ms_A_r0_f5_s0_pre"])
+                                  "s2t4_labram_ms_A_r0_f0_s0_pre", "s2scr_labram_ms_A_r0_f5_s0_pre"])
 def test_study2_ids_rejected(text):
+    # s1_labram_ms_s<k> is valid since DECISIONS 9 Dec (exploratory stage 1; tests in test_followup_jobs.py)
     with pytest.raises(J.JobIdError):
         J.parse_job_id(text)
 
