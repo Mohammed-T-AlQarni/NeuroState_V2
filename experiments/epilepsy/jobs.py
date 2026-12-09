@@ -6,6 +6,9 @@ Job IDs (shared/INTERFACES.md, *Job IDs*):
     conf_<l0 model>_<run>_r<repeat>_f<fold>_s<seed>           Level 0 confirmation (7 Dec, PC4/12): a seed, no arm;
                                                               unit conf_l0_r<r>_f<f>_s<k> (PC4's runner, apart from
                                                               the deep units of the same r, f, k)
+    t4_<model>_<run>_r0_f<fold>_s<seed>_<arm>                 T4 10-channel copies (DECISIONS 10 Dec): only the
+                                                              five versions of T4_VERSIONS, repeat 0 (Level 0 too
+                                                              has the arm, `scratch`); units: Job.unit (T4_VERSIONS)
     s1_<model>_s<seed>                                         stage 1 checkpoint (deep models, and labram_ms:
                                                               exploratory, DECISIONS 9 Dec; never used by Study 2)
     <s2round>_<model>_<run>_r<repeat>_f<fold>_s<seed>_<arm>   Study 2 (6 Dec): s2scr | s2conf, labram | labram_ms,
@@ -22,6 +25,9 @@ assemble(job, data) -> Assembly with PatientSets fit / val / t1 / t2 / t3 (also 
     t1   = TUEP patients in fold f of t1_r{r}.csv
     t2   = splits/t2.csv
     t3   = splits/t3_heldout.csv plus the t3_tuep.csv patients that are in this T1 test fold (as PC4's Level 0)
+assemble(t4 job, data) -> T4Assembly with fit / val / t4 (PC4/23, DECISIONS 10 Dec): fit and val exactly as the
+matching conf_ job (matching_job) from windows10/; t4 = every Nigeria and Guinea-Bissau patient of labels.csv that has
+a windows10 file (one Nigeria patient has no window, PC1/06: counted in extra, never scored).
 Before anything the split files are checked against splits/LOCK.sha256 (and, for the real package, LOCK.sha256
 itself against the hash locked in PC1 checkpoint 04); after assembly no test patient may be in fit or val.
 
@@ -66,6 +72,16 @@ STAGE1_MODEL = {"labram_ms": "labram"}
 # stage 1 jobs of models outside DEEP_MODELS: s1_labram_ms_s<k> (exploratory seizure follow-up, DECISIONS 9 Dec). Their
 # checkpoints are never a pre arm's start (STAGE1_MODEL above is unchanged) and the job scores nothing (stage1.py).
 S1_EXPLORE_MODELS = ("labram_ms",)
+# T4, the 10-channel copies (DECISIONS 10 Dec (1), (2), (5); PC4/23): each level's preregistered final setting and
+# Study 2's labram_ms; repeat 0, folds 0-4, seeds 0-4. The matching job (same patients, settings, seeds) is the conf_
+# job of the same model / run / fold / seed / arm, for labram_ms the s2conf_ job. Units (rule 11): the Study 2 pair
+# labram + labram_ms shares one unit per fold x seed (t4_s2_...); every other model has its own (t4_<model>_... ,
+# Level 0 t4_l0_...).
+T4_VERSIONS = {"spectral_gbm": ("A", "scratch"), "shallow": ("A", "scratch"), "hybrid": ("B", "scratch"),
+               "labram": ("A", "pre"), "labram_ms": ("A", "pre")}
+T4_PAIR = ("labram", "labram_ms")
+T4_GROUPS = ("nigeria", "guinea_bissau")
+T4_CHANNELS = ("F7", "F3", "F4", "F8", "T3", "T4", "T5", "T6", "O1", "O2")
 N_REPEATS, N_FOLDS, N_SEEDS = 3, 5, 5
 LEVEL = {"spectral_lr": 0, "spectral_gbm": 0, "microstates_lr": 0, "microstates_koenig_lr": 0, "eegnet": 1, "deep4": 1, "shallow": 1,
          "hybrid": 2, "seqcnn": 2, "labram": 3, "cbramod": 3, "labram_ms": 3}
@@ -81,11 +97,12 @@ POSITIVE = "epilepsy"
 
 _D = r"(0|[1-9]\d*)"
 _RERUN = r"(?:_(rerun[1-9]\d*))?"
-_RE_MAIN = re.compile(rf"^({'|'.join(ROUNDS)})_({'|'.join(DEEP_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
+_RE_MAIN = re.compile(rf"^({'|'.join(r for r in ROUNDS if r != 't4')})_({'|'.join(DEEP_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
                       rf"({'|'.join(ARMS + (RAND_ARM,))}){_RERUN}$")
 _RE_L0 = re.compile(rf"^l0_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}{_RERUN}$")
 _RE_L0_CONF = re.compile(rf"^conf_({'|'.join(L0_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}{_RERUN}$")
 _RE_S1 = re.compile(rf"^s1_({'|'.join(DEEP_MODELS + S1_EXPLORE_MODELS)})_s{_D}{_RERUN}$")
+_RE_T4 = re.compile(rf"^t4_({'|'.join(T4_VERSIONS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_({'|'.join(ARMS)}){_RERUN}$")
 _RE_S2 = re.compile(rf"^({'|'.join(S2_ROUNDS)})_({'|'.join(S2_MODELS)})_({'|'.join(RUNS)})_r{_D}_f{_D}_s{_D}_"
                     rf"({'|'.join(ARMS)}){_RERUN}$")
 
@@ -141,6 +158,9 @@ class Job:
             return f"s1_s{self.seed}"
         if self.round == "l0":
             return f"l0_r{self.repeat}_f{self.fold}"
+        if self.round == "t4" and LEVEL.get(self.model) != 0:      # DECISIONS 10 Dec (5)
+            tag = "s2" if self.model in T4_PAIR else self.model
+            return f"t4_{tag}_r{self.repeat}_f{self.fold}_s{self.seed}"
         if LEVEL.get(self.model) == 0:                    # Level 0 confirmation: PC4's own unit (7 Dec)
             return f"{self.round}_l0_r{self.repeat}_f{self.fold}_s{self.seed}"
         return f"{self.round}_r{self.repeat}_f{self.fold}_s{self.seed}"
@@ -199,6 +219,11 @@ def parse_job_id(text: str) -> Job:
     elif (m := _RE_S1.match(text)):
         model, s, rerun = m.groups()
         job = Job("s1", model, seed=int(s), rerun=rerun)
+    elif (m := _RE_T4.match(text)):
+        model, run, r, f, s, arm, rerun = m.groups()
+        job = Job("t4", model, run, int(r), int(f), int(s), arm, rerun)
+        if (run, arm) != T4_VERSIONS[model] or job.repeat != 0:
+            raise JobIdError(f"t4 has only {model} {' '.join(T4_VERSIONS[model])}, repeat 0 (DECISIONS 10 Dec): {text!r}")
     elif (m := _RE_S2.match(text)):
         rnd, model, run, r, f, s, arm, rerun = m.groups()
         job = Job(rnd, model, run, int(r), int(f), int(s), arm, rerun)
@@ -216,7 +241,7 @@ def build_job_id(job: Job | None = None, **kw) -> str:
         text = f"s1_{j.model}_s{j.seed}{suffix}"
     elif j.round == "l0":
         text = f"l0_{j.model}_{j.run}_r{j.repeat}_f{j.fold}{suffix}"
-    elif LEVEL.get(j.model) == 0:
+    elif LEVEL.get(j.model) == 0 and j.round != "t4":
         text = f"{j.round}_{j.model}_{j.run}_r{j.repeat}_f{j.fold}_s{j.seed}{suffix}"
     else:
         text = f"{j.round}_{j.model}_{j.run}_r{j.repeat}_f{j.fold}_s{j.seed}_{j.arm}{suffix}"
@@ -636,12 +661,56 @@ class Assembly:
         return out
 
 
-def assemble(job, data, **set_kw) -> Assembly:
-    """Job (or job ID) + package (Package or folder) -> fit / val / t1 / t2 / t3 PatientSets. See module docstring."""
+@dataclass
+class T4Assembly:
+    """fit / val / t4 of a t4 job (PC4/23). t4: the external patients with a windows10 file."""
+    job: Job
+    fit: PatientSet
+    val: PatientSet
+    t4: PatientSet
+    lock_sha: str | None = None
+    extra: dict = field(default_factory=dict)
+
+    def __getitem__(self, key):
+        return getattr(self, key)
+
+    def keys(self):
+        return ["fit", "val", "t4"]
+
+    def items(self):
+        return [(k, self[k]) for k in self.keys()]
+
+    def values(self):
+        return [self[k] for k in self.keys()]
+
+    def sets(self) -> dict:
+        return {k: self[k] for k in self.keys()}
+
+    counts = Assembly.counts
+
+
+def matching_job(job) -> Job:
+    """The job whose patients, settings and seeds a t4 job copies (DECISIONS 10 Dec (2)): conf_ of the same model,
+    run, repeat, fold, seed and arm (Level 0: no arm); labram_ms: the Study 2 s2conf_ job."""
     job = parse_job_id(job) if isinstance(job, str) else job
-    if job.round == "s1":
-        raise ValueError("stage 1 jobs use the TUSZ seizure windows (PC1's stage1.py), not assemble()")
-    pkg = data if isinstance(data, Package) else Package(data)
+    if job.round != "t4":
+        raise ValueError(f"{job.id} is not a t4 job")
+    if LEVEL[job.model] == 0:
+        return Job("conf", job.model, job.run, job.repeat, job.fold, job.seed)
+    return Job("s2conf" if job.model in S2_MODELS and job.model not in DEEP_MODELS else "conf", job.model, job.run,
+               job.repeat, job.fold, job.seed, job.arm)
+
+
+def t4_patients(pkg) -> tuple:
+    """(sorted T4 patients with a windows10 file, sorted T4 patients without one): Nigeria and Guinea-Bissau."""
+    pkg = pkg if isinstance(pkg, Package) else Package(pkg)
+    allp = sorted(p for p, g in pkg.group.items() if g in T4_GROUPS)
+    has = [p for p in allp if (pkg.root / "windows10" / pkg.group[p] / f"{p}.npz").is_file()]
+    return has, sorted(set(allp) - set(has))
+
+
+def _fit_val_pids(job, pkg) -> tuple:
+    """(fit, val, t1 test-fold) patient lists of a T1 job (fit before dropping patients without windows)."""
     t1all = pkg.split(f"t1_r{job.repeat}")
     val_pids = pkg.split(f"t1_r{job.repeat}_f{job.fold}_val").pid.tolist()
     t1_pids = t1all.pid[t1all.fold == job.fold].tolist()
@@ -650,6 +719,50 @@ def assemble(job, data, **set_kw) -> Assembly:
     fit = [p for p in train_folds if p not in vset]
     if job.run in ("B", "C"):
         fit += pkg.split(f"run_{job.run}_extra").pid.tolist()
+    return fit, val_pids, t1_pids
+
+
+def assemble_t4(job, data, **set_kw) -> T4Assembly:
+    """fit / val of the matching conf_ job read from windows10/, plus the T4 set (module docstring)."""
+    job = parse_job_id(job) if isinstance(job, str) else job
+    pkg = data if isinstance(data, Package) else Package(data)
+    fit, val_pids, t1_pids = _fit_val_pids(job, pkg)
+    t4, t4_without = t4_patients(pkg)
+    t1set = set(t1_pids)          # the T1-T3 test sets of the matching job, as in assemble()
+    tests = t1set | set(pkg.split("t2").pid) | set(pkg.split("t3_heldout").pid) |         {p for p in pkg.split("t3_tuep").pid if p in t1set}
+    if tests & (set(fit) | set(val_pids)):
+        raise LeakError(f"T1-T3 test patient(s) in the fit or val set of {job.id}")
+    tuh = set(pkg.split(f"t1_r{job.repeat}").pid) | tests | set(fit) | set(val_pids)
+    if set(t4) & tuh:
+        raise LeakError(f"T4 patient(s) in a TUH set of {job.id}")
+    if set(val_pids) & set(fit) or len(set(fit)) != len(fit):
+        raise LeakError(f"validation or duplicate patients in the fit set of {job.id}")
+    folder = job.windows_folder
+    has_windows = lambda p: (pkg.root / folder / pkg.group[p] / f"{p}.npz").is_file()
+    fit_without = [p for p in fit if not has_windows(p)]
+    fit = [p for p in fit if has_windows(p)]
+    n = sum(not has_windows(p) for p in set(val_pids))
+    if n:
+        raise MissingWindowsError(f"{n} val patient(s) of {job.id} have no windows file in {folder}/")
+    if not t4:
+        raise MissingWindowsError(f"no T4 patient has a windows file in {folder}/")
+    mk = lambda pids, nm: pkg.patient_set(sorted(pids), folder=folder, name=nm, **set_kw)
+    return T4Assembly(job, mk(fit, "fit"), mk(val_pids, "val"), mk(t4, "t4"), lock_sha=pkg.lock_sha,
+                      extra={"fit_without_windows": len(fit_without), "t4_without_windows": len(t4_without),
+                             "matching_job": matching_job(job).id})
+
+
+def assemble(job, data, **set_kw) -> Assembly:
+    """Job (or job ID) + package (Package or folder) -> fit / val / t1 / t2 / t3 PatientSets. See module docstring.
+    A t4 job gets a T4Assembly (fit / val / t4) instead."""
+    job = parse_job_id(job) if isinstance(job, str) else job
+    if job.round == "s1":
+        raise ValueError("stage 1 jobs use the TUSZ seizure windows (PC1's stage1.py), not assemble()")
+    if job.round == "t4":
+        return assemble_t4(job, data, **set_kw)
+    pkg = data if isinstance(data, Package) else Package(data)
+    fit, val_pids, t1_pids = _fit_val_pids(job, pkg)
+    vset = set(val_pids)
     t2 = pkg.split("t2").pid.tolist()
     t1set = set(t1_pids)
     t3 = pkg.split("t3_heldout").pid.tolist() + [p for p in pkg.split("t3_tuep").pid if p in t1set]
@@ -699,6 +812,9 @@ def fold_maps_with_record(job, fit_set: PatientSet, fitter=None):
         return maps, {"source": "stand-in fitter (fake package, tests only)", "sha256": None}
     from experiments.epilepsy import study_template as ST
     path = ST.default_path()
+    if job.channels == 10:                       # t4 (DECISIONS 10 Dec (3)): the template restricted to 10 channels
+        maps, rec = ST.load_template10(path)
+        return np.asarray(maps, dtype=np.float32), {**rec, "backfit": "every sample of x_ms (argmax |r|, no smoothing)"}
     maps = np.asarray(ST.load_template(path, sha256=ST.TEMPLATE_SHA256), dtype=np.float32)
     return maps, {"source": "study template", "file": path.name, "sha256": ST.TEMPLATE_SHA256,
                   "backfit": "every sample of x_ms (argmax |r|, no smoothing)"}
@@ -747,6 +863,10 @@ def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, as
         raise ValueError(f"unknown round {round!r}")
     if round in S2_ROUNDS and (set(models) - set(S2_MODELS) or RAND_ARM in arms):
         raise ValueError(f"Study 2 rounds take only {S2_MODELS} and arms {ARMS}")
+    if round == "t4":                    # only the five versions of DECISIONS 10 Dec, repeat 0 (or t4_job_list)
+        bad = [m for m in models if m not in T4_VERSIONS] + [r for r in repeats if r != 0]
+        if bad or any((run, a) != T4_VERSIONS[m] for m in models for run in runs for a in arms):
+            raise ValueError(f"t4 has only {T4_VERSIONS}, repeat 0 (DECISIONS 10 Dec): use t4_job_list()")
     amap = read_assignment(assignment) if assignment is not None else {}
     units = []
     for r in repeats:
@@ -760,7 +880,7 @@ def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, as
                 model_arms = list(arms)
                 if round == "scr" and model in FOUNDATION_MODELS and RAND_ARM not in model_arms:
                     model_arms.append(RAND_ARM)          # the rand control belongs to every screening unit (3 Dec)
-                for arm in ([None] if round == "l0" or LEVEL[model] == 0 else model_arms):
+                for arm in ([None] if round == "l0" or (LEVEL[model] == 0 and round != "t4") else model_arms):
                     if arm == RAND_ARM and not (round == "scr" and model in FOUNDATION_MODELS):
                         continue
                     j = Job(round, model, run, r, f, k, arm)
@@ -779,3 +899,47 @@ def make_job_list(round, models, runs, repeats, folds, seeds=(0,), arms=ARMS, as
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         df.to_csv(out, index=False)
     return df
+
+
+T4_MACHINE = {"labram": "PC1", "labram_ms": "PC1", "shallow": "PC2", "hybrid": "PC2", "spectral_gbm": "PC4"}
+
+
+def t4_job_list(models=None, out=None) -> pd.DataFrame:
+    """The 125 t4 jobs (DECISIONS 10 Dec (2), (5)): 5 versions x repeat 0 x folds 0-4 x seeds 0-4, with the
+    machine of DECISIONS 10 Dec (5); columns as make_job_list. Ordered by machine, unit, model."""
+    rows = []
+    for model in (models or T4_VERSIONS):
+        run, arm = T4_VERSIONS[model]
+        for f in range(N_FOLDS):
+            for k in range(N_SEEDS):
+                j = Job("t4", model, run, 0, f, k, arm)
+                rows.append({"job_id": build_job_id(j), "unit": j.unit, "round": "t4", "level": j.level,
+                             "model": model, "run": run, "repeat": 0, "fold": f, "seed": k, "arm": arm,
+                             "fold_seed": j.fold_seed, "net_seed": j.net_seed, "machine": T4_MACHINE[model]})
+    df = pd.DataFrame(rows).sort_values(["machine", "unit", "model"], kind="stable").reset_index(drop=True)
+    df.insert(0, "priority", range(len(df)))
+    df = df[JOB_COLS]
+    if out is not None:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        df.to_csv(out, index=False)
+    return df
+
+
+def main(argv=None):
+    """python -m experiments.epilepsy.jobs --t4-list t4_jobs.csv [--machine PC1]: write the t4 job list (all 125, or
+    one machine's share, DECISIONS 10 Dec (5)) for run_job --jobs ... --machine ... and t4_analysis --jobs."""
+    import argparse
+    ap = argparse.ArgumentParser(description=main.__doc__)
+    ap.add_argument("--t4-list", required=True, metavar="CSV")
+    ap.add_argument("--machine", choices=sorted(set(T4_MACHINE.values())), default=None)
+    a = ap.parse_args(argv)
+    df = t4_job_list()
+    if a.machine:
+        df = df[df.machine == a.machine]
+    Path(a.t4_list).parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(a.t4_list, index=False)
+    print(f"{len(df)} t4 jobs written to {a.t4_list}")
+
+
+if __name__ == "__main__":
+    main()

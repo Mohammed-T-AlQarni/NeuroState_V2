@@ -17,8 +17,13 @@ progress.pt. Nothing metric-like is printed (rule 14a; screening choices use val
   ops repo (PCn/units/claims.md: commit, pull --rebase, push, earliest claim wins; shared/INTERFACES.md).
 - Stage 1 (s1_<model>_s<k>) jobs are run by PC1's stage1.run_s1_job (3 Dec), which does its own skip / resume,
   .running lock and results folder; pool claims and --parallel work for them as for any other job.
-- Level 0 (l0_...) jobs are PC4's (level0/run_l0.py) and are refused here; T4 (t4_...) waits for the director's
-  T4 prompt and is refused for now.
+- Level 0 (l0_..., and t4_spectral_gbm_...) jobs are PC4's (level0/run_l0.py) and are refused here.
+- T4 (t4_..., DECISIONS 10 Dec; PC4/23): the 10-channel copy of a conf_ job (jobs.matching_job: same fit and val
+  patients, same settings and network seed) read from windows10/. It predicts the validation and T4 patients only;
+  oof_predictions.csv holds the T4 rows and val_predictions.csv the validation rows. The job computes NO metric on T4
+  (no fold_metrics.csv); the validation threshold is fixed as for every job. hybrid uses the study template
+  restricted to 10 channels; the pre arm (labram, labram_ms) loads the 19-channel s1_labram_s<k>.pt as it is
+  (T4_PRE_START).
 - The code commit is read with git (NS_GIT, then git on the PATH) or, without git, straight from .git (4 Dec).
 """
 from __future__ import annotations
@@ -52,6 +57,21 @@ REPO = Path(__file__).resolve().parents[2]
 # (DECISIONS 6 Dec, PC4/08); "mean" only when a job asks for it (--cfg pool=mean)
 FALLBACK_CFG = {"pool": "attention", "lr": 1e-3, "head_lr": 1e-3, "finetune_lr": 1e-4, "head_epochs": 5,
                 "max_epochs": 40, "patience": 8, "batch": 64, "weight_decay": 1e-3, "dropout": 0.5}
+
+
+# PC4/23 step 3: what a 10-channel pre arm keeps from the 19-channel stage 1 checkpoint. LaBraM's channel position
+# embedding is one table for all 128 electrodes of its list (pos_embed [1, 129, 200], row 0 = the class token); a
+# model picks rows by electrode index, so the 10- and 19-channel models have the same parameters and the checkpoint
+# loads unchanged (train.load_encoder, strict on names and shapes).
+T4_PRE_START = {
+    "checkpoint": "19-channel s1_labram_s<k>.pt (labram and labram_ms); no new stage 1 (DECISIONS 10 Dec (2))",
+    "kept": "every encoder weight: temporal patch convolution, class token, time embedding, the 12 transformer "
+            "blocks, fc_norm, and the position-embedding rows of the 10 channels F7 F3 F4 F8 T3 T4 T5 T6 O1 O2 "
+            "(the same rows they had in stage 1) and of the class token",
+    "unused": "the position-embedding rows of FP1 FP2 FZ C3 CZ C4 P3 PZ P4 (and of every other electrode): loaded "
+              "with the table but never read by a 10-channel model",
+    "fresh": "the output layer (head) and the attention pool, as in every pre arm; labram_ms also its microstate "
+             "branch (24 features -> 32, independent of the channel count) and the 10-channel maps buffer"}
 
 
 class Refused(RuntimeError):
@@ -355,8 +375,6 @@ def foundation_record(job, fitted, cfg):
 def check_runnable(job):
     if job.round == "l0" or J.LEVEL.get(job.model) == 0:      # l0_ and conf_<Level 0 model>_ (7 Dec)
         raise Refused("Level 0 jobs are run by PC4's level0/run_l0.py, not here")
-    if job.round == "t4":
-        raise Refused("T4 jobs wait for the director's T4 prompt (T4 is opened once, at the end)")
 
 
 def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=None, machine=None, preload=False,
@@ -410,14 +428,20 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
         fitted = train.fit(job.model, asm.fit, asm.val, cfg, progress)
         fit_min = (time.time() - t_fit) / 60
         log(f"fit finished in {fit_min:.1f} min")
-        preds = {k: predict(train, fitted, asm[k]) for k in ("val", "t1", "t2", "t3")}
+        t4 = job.round == "t4"
+        preds = {k: predict(train, fitted, asm[k]) for k in (("val", "t4") if t4 else ("val", "t1", "t2", "t3"))}
         y_val = asm.val.labels[[asm.val.pids.index(p) for p in preds["val"].pid]]
         thr = scoring.threshold_at_specificity(y_val, preds["val"].prob.to_numpy(), scoring.SPEC_TARGET)
         log("threshold fixed on the validation patients (90% specificity)")
 
-        write_csv_atomic(out / "oof_predictions.csv", oof_table(asm, preds))
+        if t4:      # T4 rows written, never scored by the job (DECISIONS 10 Dec (6)); no fold_metrics.csv
+            write_csv_atomic(out / "oof_predictions.csv", oof_table(asm, preds, tests=("t4",)))
+            log("T4 predictions written (not scored)")
+        else:
+            write_csv_atomic(out / "oof_predictions.csv", oof_table(asm, preds))
         write_csv_atomic(out / "val_predictions.csv", oof_table(asm, preds, tests=("val",)))
-        write_csv_atomic(out / "fold_metrics.csv", fold_metrics(job, asm, preds, thr))
+        if not t4:
+            write_csv_atomic(out / "fold_metrics.csv", fold_metrics(job, asm, preds, thr))
         read_stats = {k: dict(asm[k].read_stats) for k in asm.keys()}
         res = {"job_id": job.id, "status": "done", "round": job.round, "model": job.model, "level": job.level,
                "run": job.run, "repeat": job.repeat, "fold": job.fold, "seed": job.seed, "arm": job.arm,
@@ -432,6 +456,10 @@ def run_one(job_id, data=None, results=None, train_module=TRAIN_MODULE, device=N
                "read_stats": read_stats, "started": started, "finished": now(),
                "minutes": round((time.time() - t0) / 60, 3), "fit_minutes": round(fit_min, 3),
                "resumed": resumed, "foundation": foundation_record(job, fitted, cfg)}
+        if t4:
+            res["t4"] = {"matching_job": asm.extra["matching_job"], "channels": list(J.T4_CHANNELS),
+                         "windows": job.windows_folder, "t4_without_windows": asm.extra["t4_without_windows"],
+                         "scored_by_job": False, "pre_start": T4_PRE_START if job.arm == "pre" else None}
         write_json_atomic(out / "results.json", res)              # written last: marks the job finished
         log(f"done in {res['minutes']:.2f} min")
         return "done"

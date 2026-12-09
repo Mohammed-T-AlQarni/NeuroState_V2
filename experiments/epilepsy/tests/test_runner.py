@@ -55,7 +55,7 @@ def cli(args, tmp_path, **extra):
 # ------------------------------------------------------------------------------------------ job IDs
 
 VALID = ["scr_eegnet_C_r0_f3_s0_pre", "conf_labram_C_r2_f1_s4_scratch", "l0_microstates_lr_B_r1_f2", "s1_eegnet_s3",
-         "scr_deep4_A_r0_f4_s0_scratch_rerun1", "t4_hybrid_B_r1_f0_s2_pre", "l0_spectral_gbm_A_r0_f0_rerun2",
+         "scr_deep4_A_r0_f4_s0_scratch_rerun1", "t4_hybrid_B_r0_f0_s2_scratch", "l0_spectral_gbm_A_r0_f0_rerun2",
          "s1_cbramod_s0"]
 INVALID = ["", "scr_eegnet_C_r0_f3_s0", "scr_eegnet_D_r0_f3_s0_pre", "scr_eegnet_C_r3_f0_s0_pre",
            "scr_eegnet_C_r0_f5_s0_pre", "scr_eegnet_C_r0_f0_s5_pre", "scr_eegnet_C_r0_f0_s0_both",
@@ -80,6 +80,8 @@ def test_job_id_rejected(text):
 def test_every_generated_job_round_trips():
     n = 0
     for rnd in J.ROUNDS:
+        if rnd == "t4":                  # t4: only the five versions of DECISIONS 10 Dec (tests/test_t4.py)
+            continue
         for m in J.DEEP_MODELS:
             for run in J.RUNS:
                 for r in range(3):
@@ -89,7 +91,9 @@ def test_every_generated_job_round_trips():
                                 j = J.Job(rnd, m, run, r, f, s, arm)
                                 assert J.parse_job_id(J.build_job_id(j)) == j
                                 n += 1
-    assert n == 3 * 7 * 3 * 3 * 5 * 5 * 2
+    assert n == 2 * 7 * 3 * 3 * 5 * 5 * 2
+    for jid in J.t4_job_list().job_id:
+        assert J.build_job_id(J.parse_job_id(jid)) == jid
 
 
 def test_job_reads_like_the_stand_in_dict():
@@ -202,7 +206,7 @@ def test_seeds_and_units():
     assert j.fold_seed == 203 and j.net_seed == 4203 and j.unit == "conf_r2_f3_s4"
     assert J.parse_job_id("s1_eegnet_s3").net_seed == 3000
     assert J.parse_job_id("scr_hybrid_A_r0_f4_s0_scratch").level == 2
-    assert J.parse_job_id("t4_eegnet_A_r0_f4_s0_scratch").windows_folder == "windows10"
+    assert J.parse_job_id("t4_shallow_A_r0_f4_s0_scratch").windows_folder == "windows10"
 
 
 # ------------------------------------------------------------------------------------------ lock and assembly
@@ -472,7 +476,8 @@ def test_parallel_jobs_and_refusals(pkg, tmp_path):
     assert s.returncode == 0
     assert (tmp_path / "par" / ids[1] / "oof_predictions.csv").read_bytes() == \
         (tmp_path / "ser" / ids[1] / "oof_predictions.csv").read_bytes()
-    assert R.run_one("t4_eegnet_A_r0_f0_s0_scratch", pkg, tmp_path / "x", "_runner_stub", quiet=True) == "refused"
+    # t4 deep jobs run since PC4/23; the Level 0 t4 job is PC4's (level0/run_l0.py) and refused here
+    assert R.run_one("t4_spectral_gbm_A_r0_f0_s0_scratch", pkg, tmp_path / "x", "_runner_stub", quiet=True) == "refused"
 
 
 # ------------------------------------------------------------------ stage 1 through the runner (PC3/03, 3 Dec)

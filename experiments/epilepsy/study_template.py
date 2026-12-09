@@ -246,6 +246,44 @@ def load_template(path=None, sha256=None) -> np.ndarray:
     return maps
 
 
+# ------------------------------------------------------------------------------------------------ 10 channels (T4)
+# DECISIONS 10 Dec (3), PC4/23: the 10-channel copies for T4 (round t4) use the study template restricted to the 10
+# shared channels, re-referenced to their mean, each map scaled to unit norm; not refitted. Map order and sign are
+# the template's. Values are rounded to ROUND10 decimals so the same template gives the same maps (and SHA-256) on
+# every machine; TEMPLATE10_SHA256 pins them (sha256 of json.dumps of the rounded [4, 10] list).
+CH10 = ["F7", "F3", "F4", "F8", "T3", "T4", "T5", "T6", "O1", "O2"]
+ROUND10 = 10
+TEMPLATE10_SHA256 = "d8801265960c862097e2b20c112aceffede17fda723f5591923d3416c20901d5"
+
+
+def restrict_maps(maps19) -> np.ndarray:
+    """[4, 19] (CH19 order) -> [4, 10] (CH10 order): the 10 channels, minus their mean, unit L2 norm per map."""
+    m = np.asarray(maps19, dtype=np.float64)
+    if m.shape != (4, len(CH19)):
+        raise ValueError(f"expected [4, 19] maps in CH19 order, got {m.shape}")
+    m = m[:, [CH19.index(c) for c in CH10]]
+    m = m - m.mean(axis=1, keepdims=True)
+    return np.round(m / np.linalg.norm(m, axis=1, keepdims=True), ROUND10)
+
+
+def maps10_sha256(maps10) -> str:
+    return hashlib.sha256(json.dumps(np.round(np.asarray(maps10, dtype=np.float64), ROUND10).tolist())
+                          .encode("utf-8")).hexdigest()
+
+
+def load_template10(path=None) -> tuple:
+    """(maps [4, 10] in CH10 order, record): the pinned study template (TEMPLATE_SHA256) restricted to 10 channels;
+    refused unless the result's SHA-256 is TEMPLATE10_SHA256. Both constants are read at call time."""
+    path = Path(path) if path else default_path()
+    maps = restrict_maps(load_template(path, sha256=TEMPLATE_SHA256))
+    sha10 = maps10_sha256(maps)
+    if sha10 != TEMPLATE10_SHA256:
+        raise ValueError(f"10-channel template SHA-256 {sha10[:12]} is not the pinned {TEMPLATE10_SHA256[:12]}")
+    return maps, {"source": "study template restricted to 10 channels (DECISIONS 10 Dec (3))", "file": path.name,
+                  "sha256": TEMPLATE_SHA256, "sha256_10": sha10, "channels": list(CH10),
+                  "rule": "10 channels, minus their mean, unit L2 norm per map, rounded to 10 decimals; not refitted"}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--fit", metavar="PID_LIST", help="text file, one patient per line (never committed)")

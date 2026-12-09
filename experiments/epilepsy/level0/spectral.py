@@ -16,6 +16,10 @@ the training fold); `spectral_gbm` = LightGBM (settings in GBM_PARAMS).
 
 The features of a patient don't depend on the fold, so they are computed once per package and cached in
 NS_RESULTS/features/ (local only: the cache holds patient codes, never put it in git).
+
+10 channels (T4 copy, DECISIONS 10 Dec; PC4/23): `channels=CH10` reads windows10/ (the 10 shared channels, average of
+their own 10) and computes the same features from those channels only: relative band power 10 x 5 = 50, entropy 10,
+coherence for the COH_PAIRS with both channels among the 10 (7 pairs) x 5 = 35; 95 features, own cache folder.
 """
 from pathlib import Path
 
@@ -26,6 +30,8 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from experiments.epilepsy.level0.common import CH19, PREFIXES, SFREQ, package_fingerprint
+
+CH10 = ["F7", "F3", "F4", "F8", "T3", "T4", "T5", "T6", "O1", "O2"]
 
 BANDS = {"delta": (1.0, 4.0), "theta": (4.0, 8.0), "alpha": (8.0, 13.0), "beta": (13.0, 30.0), "gamma": (30.0, 40.0)}
 FMIN, FMAX = 1.0, 40.0
@@ -54,72 +60,93 @@ def _band_mask(lo, hi):
 BAND_MASKS = {b: _band_mask(lo, hi) for b, (lo, hi) in BANDS.items()}
 
 
-def feature_names():
-    names = [f"relpow_{b}_{c}" for b in BANDS for c in CH19]
-    names += [f"entropy_{c}" for c in CH19]
-    names += [f"coh_{b}_{a}-{c}" for b in BANDS for a, c in COH_PAIRS]
+def feature_names(channels=CH19):
+    pairs = pairs_for(channels)
+    names = [f"relpow_{b}_{c}" for b in BANDS for c in channels]
+    names += [f"entropy_{c}" for c in channels]
+    names += [f"coh_{b}_{a}-{c}" for b in BANDS for a, c in pairs]
     return names
+
+
+def pairs_for(channels):
+    """COH_PAIRS with both channels in `channels` (all 13 for CH19, 7 for CH10), in COH_PAIRS order."""
+    return [(a, b) for a, b in COH_PAIRS if a in channels and b in channels]
+
+
+def _pair_index(channels):
+    if list(channels) == CH19:
+        return _PI, _PJ
+    pairs = pairs_for(channels)
+    return np.array([list(channels).index(a) for a, _ in pairs]), np.array([list(channels).index(b) for _, b in pairs])
 
 
 N_FEATURES = len(feature_names())
 
 
-def window_spectra(x):
-    """x: float [n_win, 19, 512] -> per-window summed auto-spectra [n, 19, F] and cross-spectra [n, P, F] (complex)."""
+def window_spectra(x, pi=_PI, pj=_PJ):
+    """x: float [n_win, C, 512] -> per-window summed auto-spectra [n, C, F] and cross-spectra [n, P, F] (complex).
+    pi, pj: the channel indices of the coherence pairs (default: the 13 pairs in CH19)."""
     n = x.shape[0]
-    auto = np.zeros((n, len(CH19), len(_FREQS)), np.float64)
-    cross = np.zeros((n, len(COH_PAIRS), len(_FREQS)), np.complex128)
+    auto = np.zeros((n, x.shape[1], len(_FREQS)), np.float64)
+    cross = np.zeros((n, len(pi), len(_FREQS)), np.complex128)
     starts = range(0, x.shape[-1] - NPERSEG + 1, HOP)
     for i in range(0, n, CHUNK):
         xc = np.asarray(x[i:i + CHUNK], dtype=np.float32)
         for s in starts:
             X = np.fft.rfft(xc[:, :, s:s + NPERSEG] * _HANN, axis=-1)
             auto[i:i + CHUNK] += (X.real ** 2 + X.imag ** 2)
-            cross[i:i + CHUNK] += X[:, _PI] * np.conj(X[:, _PJ])
+            cross[i:i + CHUNK] += X[:, pi] * np.conj(X[:, pj])
     return auto, cross
 
 
-def features_from_sums(auto, cross):
-    """auto [19, F], cross [P, F]: spectra summed over segments -> 179 features."""
+def features_from_sums(auto, cross, pi=_PI, pj=_PJ):
+    """auto [C, F], cross [P, F]: spectra summed over segments -> 179 features (95 for CH10)."""
     tot = auto[:, _INB].sum(1) + 1e-30
     rel = [auto[:, m].sum(1) / tot for m in BAND_MASKS.values()]
     p = auto[:, _INB] / tot[:, None]
     ent = -(p * np.log(p + 1e-30)).sum(1) / np.log(_INB.sum())
-    coh_f = (np.abs(cross) ** 2) / (auto[_PI] * auto[_PJ] + 1e-30)
+    coh_f = (np.abs(cross) ** 2) / (auto[pi] * auto[pj] + 1e-30)
     coh = [coh_f[:, m].mean(1) for m in BAND_MASKS.values()]
     return np.concatenate(rel + [ent] + coh)
 
 
-def patient_features(x) -> dict:
-    """x: [n_win, 19, 512] -> {prefix name: 179 features} for all windows and the first 1 / 2 / 5 / 10 minutes."""
-    auto, cross = window_spectra(x)
+def patient_features(x, channels=CH19) -> dict:
+    """x: [n_win, C, 512] -> {prefix name: features} for all windows and the first 1 / 2 / 5 / 10 minutes."""
+    if x.shape[1] != len(channels):
+        raise ValueError(f"windows have {x.shape[1]} channels, expected {len(channels)}")
+    pi, pj = _pair_index(channels)
+    auto, cross = window_spectra(x, pi, pj)
     ca, cc = np.cumsum(auto, 0), np.cumsum(cross, 0)
     n = x.shape[0]
     out = {}
     for name, k in PREFIXES.items():
         k = n if k is None else min(k, n)
-        out[name] = features_from_sums(ca[k - 1], cc[k - 1])
+        out[name] = features_from_sums(ca[k - 1], cc[k - 1], pi, pj)
     return out
 
 
-def _load_x(data, pid, group):
-    with np.load(Path(data) / "windows19" / group / f"{pid}.npz") as z:
+def _load_x(data, pid, group, folder="windows19"):
+    with np.load(Path(data) / folder / group / f"{pid}.npz") as z:
         return z["x"]                          # float16 on disk; converted per chunk
 
 
-def spectral_table(data, pids, groups, cache_dir=None, log=None) -> dict:
-    """{prefix: DataFrame(index pid, 179 columns)} for these patients; cached per package (MANIFEST) if cache_dir."""
-    names = feature_names()
+def spectral_table(data, pids, groups, cache_dir=None, log=None, channels=CH19) -> dict:
+    """{prefix: DataFrame(index pid, 179 columns)} for these patients; cached per package (MANIFEST) if cache_dir.
+    channels=CH10: from windows10/, 95 columns, cache folder spectral10_<fingerprint>."""
+    ten = list(channels) == CH10
+    if not ten and list(channels) != CH19:
+        raise ValueError("channels must be CH19 or CH10")
+    names = feature_names(channels)
     pids = list(pids)
     cached = {}
-    cdir = Path(cache_dir) / f"spectral_{package_fingerprint(data)}" if cache_dir else None
+    cdir = Path(cache_dir) / f"spectral{'10' if ten else ''}_{package_fingerprint(data)}" if cache_dir else None
     if cdir and (cdir / "prob.csv").is_file():
         cached = {p: pd.read_csv(cdir / f"{p}.csv", index_col="pid") for p in PREFIXES}
     have = set(cached["prob"].index) if cached else set()
     todo = [(p, g) for p, g in zip(pids, groups) if p not in have]
     rows = {p: [] for p in PREFIXES}
     for j, (pid, g) in enumerate(todo):
-        f = patient_features(_load_x(data, pid, g))
+        f = patient_features(_load_x(data, pid, g, "windows10" if ten else "windows19"), channels)
         for p in PREFIXES:
             rows[p].append(f[p])
         if log and (j + 1) % 200 == 0:
