@@ -50,7 +50,7 @@ def test_gather_then_scores(world, tmp_path):
     for name in ("secondaries_t1.csv", "secondaries_t2_t3.csv"):
         assert (tmp_path / "s" / name).read_text().splitlines()[0] == f"# {S.LABEL}"
     rep = (tmp_path / "s" / "secondaries_report.md").read_text()
-    assert rep.count(S.LABEL) == 2 and "t01" not in rep
+    assert rep.count(S.LABEL) == 2 and "t01" not in rep and "nan" not in rep
     t1, t23 = (S.read_table(tmp_path / "s" / f) for f in ("secondaries_t1.csv", "secondaries_t2_t3.csv"))
     assert len(t1) == len(t23) == 15 and (t1.n_patients == 20).all() and (t1.n_boot == N_BOOT).all()
     assert (t1.role == "secondary").sum() == 6 and not [c for c in t1 if c.startswith("p_") or c == "p"]

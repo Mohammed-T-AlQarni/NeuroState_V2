@@ -111,8 +111,13 @@ def write_gather(g: dict, out: Path):
 def write_tables(res: dict, fake: bool, out: Path, n_boot):
     for name, df in res.items():
         _csv(df, out / f"{name}.csv")
-    vs = [f"{r['model']} {r['arm'] or ''}".strip() + (" (secondary)" if r["role"] == "secondary" else "")
-          for _, r in res["secondaries_t1"].iterrows()]
+    write_report(res, fake, out, n_boot)
+
+
+def write_report(res: dict, fake: bool, out: Path, n_boot):
+    """secondaries_report.md from the two tables (also as read back by read_table: an empty arm is NaN there)."""
+    vs = [r["model"] + (f" {r['arm']}" if isinstance(r["arm"], str) else "")
+          + (" (secondary)" if r["role"] == "secondary" else "") for _, r in res["secondaries_t1"].iterrows()]
     lines = ["# Two preregistered Study 1 secondaries" + (" (FAKE DATA)" if fake else ""), "",
              "No test; not among the 41 Holm comparisons. AUC pooled over the 5 folds of repeat 0; patient bootstrap "
              f"{n_boot} resamples (seed {stats.BOOT_SEED}). Shares at each fold's validation threshold.", "",
